@@ -3,9 +3,10 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
-use ext4fs::{Error, Ext4, FileMap, FileType, Inode, ROOT_INO};
+use ext4fs::{Error, Ext4, FileMap, FileType, Inode, NewInode, SetAttr, Timestamp, Transaction, ROOT_INO};
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 
@@ -14,6 +15,9 @@ use crate::winfsp::*;
 /// Owner/group Administrators; SYSTEM and Administrators full control,
 /// Everyone read+execute. The volume is read-only anyway.
 const SDDL: &str = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;WD)";
+/// Read-write mounts: everyone may modify (Linux permissions are not
+/// mapped to ACLs; the ext4 mode bits of new files are set separately).
+const SDDL_RW: &str = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)";
 
 pub struct Volume {
     fs: Ext4,
@@ -24,6 +28,13 @@ pub struct Volume {
     /// Present ext4 symlinks as Windows symbolic links (reparse points).
     /// When false they are followed transparently and look like plain files/dirs.
     pub links: bool,
+    /// Mounted read-write.
+    pub rw: bool,
+    /// Readers share; a commit is exclusive, so nobody sees a half-written
+    /// checkpoint.
+    lock: RwLock<()>,
+    /// Bumped after every commit; open handles refresh their cached inode.
+    version: AtomicU64,
 }
 
 /// A directory listing translated to Windows names.
@@ -45,6 +56,14 @@ struct Child {
 
 struct OpenFile {
     ino: u32,
+    hidden: bool,
+    /// For a symlink opened as a link: whether its target is a directory.
+    link_dir: Option<bool>,
+    state: Mutex<OpenState>,
+}
+
+struct OpenState {
+    version: u64,
     inode: Inode,
     map: Option<FileMap>,
     info: FileInfo,
@@ -111,6 +130,22 @@ pub fn to_win_name(name: &[u8]) -> Vec<u16> {
     out
 }
 
+/// Inverse of `to_win_name`: Windows name back to the ext4 bytes.
+pub fn from_win_name(w: &[u16]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(w.len());
+    for c in char::decode_utf16(w.iter().copied()) {
+        let c = c.ok()?;
+        let u = c as u32;
+        if (0xF000..=0xF0FF).contains(&u) {
+            out.push((u & 0xFF) as u8);
+        } else {
+            let mut b = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
+        }
+    }
+    Some(out)
+}
+
 fn lower(w: &[u16]) -> String {
     String::from_utf16_lossy(w).to_lowercase()
 }
@@ -120,8 +155,8 @@ fn guard(f: impl FnOnce() -> NTSTATUS) -> NTSTATUS {
 }
 
 impl Volume {
-    pub fn new(fs: Ext4, verbose: bool, links: bool) -> Result<Volume, String> {
-        let sddl = wide_z(SDDL);
+    pub fn new(fs: Ext4, verbose: bool, links: bool, rw: bool) -> Result<Volume, String> {
+        let sddl = wide_z(if rw { SDDL_RW } else { SDDL });
         let mut psd: *mut c_void = std::ptr::null_mut();
         let mut len = 0u32;
         let ok = unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut psd, &mut len) };
@@ -134,11 +169,88 @@ impl Volume {
         if label.is_empty() {
             label = fs.superblock().kind().to_string();
         }
-        Ok(Volume { fs, sd, dirs: Mutex::new(HashMap::new()), label, verbose, links })
+        Ok(Volume {
+            fs,
+            sd,
+            dirs: Mutex::new(HashMap::new()),
+            label,
+            verbose,
+            links,
+            rw,
+            lock: RwLock::new(()),
+            version: AtomicU64::new(0),
+        })
     }
 
     pub fn ext4(&self) -> &Ext4 {
         &self.fs
+    }
+
+    fn open_file(&self, ino: u32, inode: Inode, info: FileInfo, hidden: bool) -> Result<OpenFile, NTSTATUS> {
+        let map = if inode.is_regular() { Some(self.fs.file_map(&inode).map_err(|e| map_err(&e))?) } else { None };
+        let link_dir = (self.links && inode.is_symlink()).then_some(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0);
+        Ok(OpenFile {
+            ino,
+            hidden,
+            link_dir,
+            state: Mutex::new(OpenState { version: self.version.load(Ordering::SeqCst), inode, map, info }),
+        })
+    }
+
+    /// The handle's inode/map/info, reloaded if a commit happened since.
+    fn state<'f>(&self, of: &'f OpenFile) -> Result<MutexGuard<'f, OpenState>, NTSTATUS> {
+        let mut st = of.state.lock().unwrap();
+        let ver = self.version.load(Ordering::SeqCst);
+        if st.version != ver {
+            let inode = self.fs.read_inode(of.ino).map_err(|e| map_err(&e))?;
+            let map = if inode.is_regular() { Some(self.fs.file_map(&inode).map_err(|e| map_err(&e))?) } else { None };
+            let info = match of.link_dir {
+                Some(d) => self.link_info(&inode, of.hidden, d),
+                None => self.file_info(&inode, of.hidden),
+            };
+            *st = OpenState { version: ver, inode, map, info };
+        }
+        Ok(st)
+    }
+
+    /// Run one change as a committed transaction.
+    fn txn<R>(&self, what: &str, f: impl FnOnce(&mut Transaction<'_>) -> ext4fs::Result<R>) -> Result<R, NTSTATUS> {
+        if !self.rw {
+            return Err(STATUS_MEDIA_WRITE_PROTECTED);
+        }
+        let _w = self.lock.write().unwrap_or_else(|e| e.into_inner());
+        let res = (|| {
+            let mut t = self.fs.begin()?;
+            let r = f(&mut t)?;
+            self.fs.commit(t)?;
+            Ok(r)
+        })();
+        // Even a failed commit may have changed what is cached.
+        self.version.fetch_add(1, Ordering::SeqCst);
+        self.dirs.lock().unwrap().clear();
+        res.map_err(|e: Error| {
+            if self.verbose || !matches!(e, Error::Exists | Error::NotFound | Error::NotEmpty) {
+                eprintln!("[ext4win] {what}: {e}");
+            }
+            map_err(&e)
+        })
+    }
+
+    /// Split a Windows path into (parent inode, ext4 name of the last part).
+    fn parent_and_name(&self, path: &[u16]) -> Result<(u32, Vec<u8>), NTSTATUS> {
+        let comps: Vec<&[u16]> = path.split(|&c| c == u16::from(b'\\')).filter(|c| !c.is_empty()).collect();
+        let (last, parent) = comps.split_last().ok_or(STATUS_OBJECT_NAME_INVALID)?;
+        let r = self.walk(ROOT_INO, parent.iter().map(|c| Comp::Win(c.to_vec())).collect(), true)?;
+        let name = from_win_name(last).ok_or(STATUS_OBJECT_NAME_INVALID)?;
+        // Use the on-disk spelling if a case-insensitive match exists.
+        let name = match self.dir(r.ino) {
+            Ok(d) => match d.by_win.get(*last).or_else(|| d.by_lower.get(&lower(last))) {
+                Some(&i) => d.entries[i].raw.clone(),
+                None => name,
+            },
+            Err(_) => name,
+        };
+        Ok((r.ino, name))
     }
 
     fn log(&self, what: &str, e: &Error) {
@@ -350,6 +462,10 @@ impl Volume {
         if hidden {
             attrs |= FILE_ATTRIBUTE_HIDDEN;
         }
+        // No write permission for anyone -> Windows read-only attribute.
+        if inode.is_regular() && inode.permissions() & 0o222 == 0 {
+            attrs |= FILE_ATTRIBUTE_READONLY;
+        }
         if attrs == 0 {
             attrs = FILE_ATTRIBUTE_NORMAL;
         }
@@ -437,7 +553,8 @@ unsafe extern "C" fn get_volume_info(fs: Fs, vi: *mut VolumeInfo) -> NTSTATUS {
         let bs = v.fs.block_size();
         let vi = &mut *vi;
         vi.TotalSize = sb.blocks_count * bs;
-        vi.FreeSize = sb.free_blocks_count.min(sb.blocks_count) * bs;
+        let free = v.fs.free_counts().map(|c| c.0).unwrap_or(sb.free_blocks_count);
+        vi.FreeSize = free.min(sb.blocks_count) * bs;
         let label: Vec<u16> = v.label.encode_utf16().take(32).collect();
         vi.VolumeLabel[..label.len()].copy_from_slice(&label);
         vi.VolumeLabelLength = (label.len() * 2) as u16;
@@ -454,6 +571,7 @@ unsafe extern "C" fn get_security_by_name(
 ) -> NTSTATUS {
     guard(|| {
         let v = vol(fs);
+        let _r = v.lock.read().unwrap_or_else(|e| e.into_inner());
         // A symlink in the middle of the path: hand it to Windows to resolve.
         if v.links {
             let api = Api::get().unwrap();
@@ -486,6 +604,7 @@ unsafe extern "C" fn open(
 ) -> NTSTATUS {
     guard(|| {
         let v = vol(fs);
+        let _r = v.lock.read().unwrap_or_else(|e| e.into_inner());
         let path = wstr(name);
         let r = match v.resolve_win(path) {
             Ok(r) => r,
@@ -503,17 +622,6 @@ unsafe extern "C" fn open(
         if !is_dir && create_options & FILE_DIRECTORY_FILE != 0 {
             return STATUS_NOT_A_DIRECTORY;
         }
-        let map = if inode.is_regular() {
-            match v.fs.file_map(&inode) {
-                Ok(m) => Some(m),
-                Err(e) => {
-                    v.log("map file", &e);
-                    return map_err(&e);
-                }
-            }
-        } else {
-            None
-        };
         *fi = info;
 
         // Case-insensitive match: tell WinFsp the real on-disk case.
@@ -534,8 +642,11 @@ unsafe extern "C" fn open(
             }
         }
 
-        let of = Box::new(OpenFile { ino: r.ino, inode, map, info });
-        *pctx = Box::into_raw(of).cast();
+        let of = match v.open_file(r.ino, inode, info, is_hidden_path(path)) {
+            Ok(of) => of,
+            Err(s) => return s,
+        };
+        *pctx = Box::into_raw(Box::new(of)).cast();
         STATUS_SUCCESS
     })
 }
@@ -556,17 +667,22 @@ unsafe extern "C" fn read(
 ) -> NTSTATUS {
     guard(|| {
         let v = vol(fs);
+        let _r = v.lock.read().unwrap_or_else(|e| e.into_inner());
         let of = &*(ctx as *const OpenFile);
-        let Some(map) = &of.map else {
-            *ptransferred = 0;
-            return if of.inode.is_dir() { STATUS_FILE_IS_A_DIRECTORY } else { STATUS_END_OF_FILE };
+        let st = match v.state(of) {
+            Ok(s) => s,
+            Err(s) => return s,
         };
-        if offset >= of.inode.size {
+        let Some(map) = &st.map else {
+            *ptransferred = 0;
+            return if st.inode.is_dir() { STATUS_FILE_IS_A_DIRECTORY } else { STATUS_END_OF_FILE };
+        };
+        if offset >= st.inode.size {
             *ptransferred = 0;
             return STATUS_END_OF_FILE;
         }
         let out = std::slice::from_raw_parts_mut(buf as *mut u8, len as usize);
-        match v.fs.read_at(&of.inode, map, offset, out) {
+        match v.fs.read_at(&st.inode, map, offset, out) {
             Ok(n) => {
                 *ptransferred = n as u32;
                 STATUS_SUCCESS
@@ -579,11 +695,18 @@ unsafe extern "C" fn read(
     })
 }
 
-unsafe extern "C" fn get_file_info(_fs: Fs, ctx: *mut c_void, fi: *mut FileInfo) -> NTSTATUS {
+unsafe extern "C" fn get_file_info(fs: Fs, ctx: *mut c_void, fi: *mut FileInfo) -> NTSTATUS {
     guard(|| {
+        let v = vol(fs);
+        let _r = v.lock.read().unwrap_or_else(|e| e.into_inner());
         let of = &*(ctx as *const OpenFile);
-        *fi = of.info;
-        STATUS_SUCCESS
+        match v.state(of) {
+            Ok(st) => {
+                *fi = st.info;
+                STATUS_SUCCESS
+            }
+            Err(s) => s,
+        }
     })
 }
 
@@ -602,6 +725,7 @@ unsafe extern "C" fn read_directory(
 ) -> NTSTATUS {
     guard(|| {
         let v = vol(fs);
+        let _r = v.lock.read().unwrap_or_else(|e| e.into_inner());
         let api = Api::get().unwrap();
         let of = &*(ctx as *const OpenFile);
         let dir = match v.dir(of.ino) {
@@ -706,6 +830,7 @@ unsafe extern "C" fn resolve_reparse_points(
     psize: *mut usize,
 ) -> NTSTATUS {
     guard(|| {
+        let _r = vol(fs).lock.read().unwrap_or_else(|e| e.into_inner());
         let api = Api::get().unwrap();
         (api.FspFileSystemResolveReparsePoints)(
             fs,
@@ -730,11 +855,16 @@ unsafe extern "C" fn get_reparse_point(
 ) -> NTSTATUS {
     guard(|| {
         let v = vol(fs);
+        let _r = v.lock.read().unwrap_or_else(|e| e.into_inner());
         let of = &*(ctx as *const OpenFile);
-        if !of.inode.is_symlink() {
+        let inode = match v.state(of) {
+            Ok(st) => st.inode.clone(),
+            Err(s) => return s,
+        };
+        if !inode.is_symlink() {
             return STATUS_NOT_A_REPARSE_POINT;
         }
-        match v.reparse_buffer(&of.inode) {
+        match v.reparse_buffer(&inode) {
             Ok(data) => put_reparse(&data, buf, psize),
             Err(s) => s,
         }
@@ -808,9 +938,30 @@ unsafe extern "C" fn ro_set_security(_fs: Fs, _c: *mut c_void, _si: u32, _sd: *m
     STATUS_MEDIA_WRITE_PROTECTED
 }
 
-pub fn interface() -> &'static Interface {
-    static IFACE: std::sync::OnceLock<Interface> = std::sync::OnceLock::new();
-    IFACE.get_or_init(|| {
+pub fn interface(rw: bool) -> &'static Interface {
+    static RO: std::sync::OnceLock<Interface> = std::sync::OnceLock::new();
+    static RW: std::sync::OnceLock<Interface> = std::sync::OnceLock::new();
+    if rw {
+        return RW.get_or_init(|| {
+            let mut i = build_interface();
+            i.slots[slot::CREATE] = rw_create as *const c_void;
+            i.slots[slot::OVERWRITE] = rw_overwrite as *const c_void;
+            i.slots[slot::CLEANUP] = rw_cleanup as *const c_void;
+            i.slots[slot::WRITE] = rw_write as *const c_void;
+            i.slots[slot::FLUSH] = rw_flush as *const c_void;
+            i.slots[slot::SET_BASIC_INFO] = rw_set_basic_info as *const c_void;
+            i.slots[slot::SET_FILE_SIZE] = rw_set_file_size as *const c_void;
+            i.slots[slot::CAN_DELETE] = rw_can_delete as *const c_void;
+            i.slots[slot::RENAME] = rw_rename as *const c_void;
+            i.slots[slot::SET_SECURITY] = rw_set_security as *const c_void;
+            i
+        });
+    }
+    RO.get_or_init(build_interface)
+}
+
+fn build_interface() -> Interface {
+    {
         let mut i = Interface { slots: [std::ptr::null(); 64] };
         i.slots[slot::CREATE] = ro_create as *const c_void;
         i.slots[slot::OVERWRITE] = ro_overwrite as *const c_void;
@@ -835,7 +986,350 @@ pub fn interface() -> &'static Interface {
         i.slots[slot::GET_SECURITY] = get_security as *const c_void;
         i.slots[slot::READ_DIRECTORY] = read_directory as *const c_void;
         i
+    }
+}
+
+// ------------------------------------------------------- write callbacks
+
+fn new_inode_for(v: &Volume, parent: u32, dir: bool, attrs: u32) -> NewInode {
+    let (uid, gid) = v.fs.read_inode(parent).map(|p| (p.uid, p.gid)).unwrap_or((0, 0));
+    let mut mode = if dir { 0o755 } else { 0o644 };
+    if attrs & FILE_ATTRIBUTE_READONLY != 0 {
+        mode &= !0o222;
+    }
+    NewInode { mode, uid, gid }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn rw_create(
+    fs: Fs,
+    name: PWSTR,
+    create_options: u32,
+    _granted: u32,
+    attrs: u32,
+    _sd: *mut c_void,
+    alloc_size: u64,
+    pctx: *mut *mut c_void,
+    fi: *mut FileInfo,
+) -> NTSTATUS {
+    guard(|| {
+        let v = vol(fs);
+        let path = wstr(name);
+        let (parent, leaf) = {
+            let _r = v.lock.read().unwrap_or_else(|e| e.into_inner());
+            match v.parent_and_name(path) {
+                Ok(x) => x,
+                Err(s) => return s,
+            }
+        };
+        let dir = create_options & FILE_DIRECTORY_FILE != 0;
+        let ni = new_inode_for(v, parent, dir, attrs);
+        let ino = match v.txn("create", |t| {
+            let ino = if dir { t.mkdir(parent, &leaf, ni)? } else { t.create(parent, &leaf, ni)? };
+            if !dir && alloc_size > 0 {
+                // Allocation hint: preallocate (unwritten, beyond EOF) for
+                // contiguity; trimmed again at cleanup.
+                t.fallocate(ino, 0, alloc_size, true)?;
+            }
+            Ok(ino)
+        }) {
+            Ok(i) => i,
+            Err(s) => return s,
+        };
+        let _r = v.lock.read().unwrap_or_else(|e| e.into_inner());
+        let inode = match v.fs.read_inode(ino) {
+            Ok(i) => i,
+            Err(e) => return map_err(&e),
+        };
+        let hidden = leaf.first() == Some(&b'.');
+        let info = v.file_info(&inode, hidden);
+        *fi = info;
+        match v.open_file(ino, inode, info, hidden) {
+            Ok(of) => {
+                *pctx = Box::into_raw(Box::new(of)).cast();
+                STATUS_SUCCESS
+            }
+            Err(s) => s,
+        }
     })
+}
+
+unsafe extern "C" fn rw_overwrite(fs: Fs, ctx: *mut c_void, attrs: u32, replace: u8, alloc_size: u64, fi: *mut FileInfo) -> NTSTATUS {
+    guard(|| {
+        let v = vol(fs);
+        let of = &*(ctx as *const OpenFile);
+        let ino = of.ino;
+        let r = v.txn("overwrite", |t| {
+            t.truncate(ino, 0)?;
+            if alloc_size > 0 {
+                t.fallocate(ino, 0, alloc_size, true)?;
+            }
+            if replace != 0 || attrs & FILE_ATTRIBUTE_READONLY != 0 {
+                let mode = t.inode(ino)?.permissions();
+                let perm = if attrs & FILE_ATTRIBUTE_READONLY != 0 { mode & !0o222 } else { mode | 0o200 };
+                t.set_attr(ino, SetAttr { perm: Some(perm), ..Default::default() })?;
+            }
+            Ok(())
+        });
+        if let Err(s) = r {
+            return s;
+        }
+        let _r = v.lock.read().unwrap_or_else(|e| e.into_inner());
+        match v.state(of) {
+            Ok(st) => {
+                *fi = st.info;
+                STATUS_SUCCESS
+            }
+            Err(s) => s,
+        }
+    })
+}
+
+const CLEANUP_DELETE: u32 = 0x01;
+const CLEANUP_SET_ALLOCATION_SIZE: u32 = 0x02;
+
+unsafe extern "C" fn rw_cleanup(fs: Fs, ctx: *mut c_void, name: PWSTR, flags: u32) {
+    let _ = guard(|| {
+        let v = vol(fs);
+        let of = &*(ctx as *const OpenFile);
+        let ino = of.ino;
+        if flags & CLEANUP_DELETE != 0 && !name.is_null() {
+            let path = wstr(name).to_vec();
+            let (parent, leaf) = {
+                let _r = v.lock.read().unwrap_or_else(|e| e.into_inner());
+                match v.parent_and_name(&path) {
+                    Ok(x) => x,
+                    Err(s) => return s,
+                }
+            };
+            let _ = v.txn("delete", |t| {
+                // Make sure the name still refers to this handle's inode.
+                if t.lookup(parent, &leaf)? != Some(ino) {
+                    return Ok(());
+                }
+                if t.inode(ino)?.is_dir() {
+                    t.rmdir(parent, &leaf)
+                } else {
+                    t.unlink(parent, &leaf)
+                }
+            });
+        } else if flags & CLEANUP_SET_ALLOCATION_SIZE != 0 {
+            let _ = v.txn("trim allocation", |t| {
+                let inode = t.inode(ino)?;
+                if inode.is_regular() && inode.links_count > 0 {
+                    t.truncate(ino, inode.size)?;
+                }
+                Ok(())
+            });
+        }
+        STATUS_SUCCESS
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn rw_write(
+    fs: Fs,
+    ctx: *mut c_void,
+    buf: *mut c_void,
+    offset: u64,
+    len: u32,
+    write_to_eof: u8,
+    constrained_io: u8,
+    ptransferred: *mut u32,
+    fi: *mut FileInfo,
+) -> NTSTATUS {
+    guard(|| {
+        let v = vol(fs);
+        let of = &*(ctx as *const OpenFile);
+        let size = {
+            let _r = v.lock.read().unwrap_or_else(|e| e.into_inner());
+            match v.state(of) {
+                Ok(st) => st.inode.size,
+                Err(s) => return s,
+            }
+        };
+        let mut len = len as u64;
+        let off = if write_to_eof != 0 { size } else { offset };
+        if constrained_io != 0 {
+            // Paging I/O never extends the file.
+            if off >= size {
+                *ptransferred = 0;
+                return STATUS_SUCCESS;
+            }
+            len = len.min(size - off);
+        }
+        let data = std::slice::from_raw_parts(buf as *const u8, len as usize);
+        let ino = of.ino;
+        if let Err(s) = v.txn("write", |t| t.write_file(ino, off, data)) {
+            return s;
+        }
+        *ptransferred = len as u32;
+        let _r = v.lock.read().unwrap_or_else(|e| e.into_inner());
+        match v.state(of) {
+            Ok(st) => {
+                *fi = st.info;
+                STATUS_SUCCESS
+            }
+            Err(s) => s,
+        }
+    })
+}
+
+unsafe extern "C" fn rw_flush(fs: Fs, ctx: *mut c_void, fi: *mut FileInfo) -> NTSTATUS {
+    guard(|| {
+        // Every change is already committed (and flushed) when it returns.
+        if ctx.is_null() {
+            return STATUS_SUCCESS;
+        }
+        let v = vol(fs);
+        let _r = v.lock.read().unwrap_or_else(|e| e.into_inner());
+        let of = &*(ctx as *const OpenFile);
+        match v.state(of) {
+            Ok(st) => {
+                *fi = st.info;
+                STATUS_SUCCESS
+            }
+            Err(s) => s,
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn rw_set_basic_info(
+    fs: Fs,
+    ctx: *mut c_void,
+    attrs: u32,
+    creation: u64,
+    access: u64,
+    write: u64,
+    _change: u64,
+    fi: *mut FileInfo,
+) -> NTSTATUS {
+    guard(|| {
+        let v = vol(fs);
+        let of = &*(ctx as *const OpenFile);
+        let ino = of.ino;
+        let t2 = |ft: u64| (ft != 0 && ft != u64::MAX).then(|| Timestamp::from_filetime(ft));
+        let r = v.txn("set times/attributes", |t| {
+            let mut a = SetAttr { crtime: t2(creation), atime: t2(access), mtime: t2(write), ..Default::default() };
+            // WinFsp: only INVALID_FILE_ATTRIBUTES means "unchanged"; 0
+            // (or FILE_ATTRIBUTE_NORMAL) clears read-only.
+            if attrs != u32::MAX {
+                let mode = t.inode(ino)?.permissions();
+                let ro = attrs & FILE_ATTRIBUTE_READONLY != 0;
+                let writable = mode & 0o222 != 0;
+                if ro && writable {
+                    a.perm = Some(mode & !0o222);
+                } else if !ro && !writable {
+                    a.perm = Some(mode | 0o200);
+                }
+            }
+            if a.perm.is_none() && a.atime.is_none() && a.mtime.is_none() && a.crtime.is_none() {
+                return Ok(());
+            }
+            t.set_attr(ino, a)
+        });
+        if let Err(s) = r {
+            return s;
+        }
+        let _r = v.lock.read().unwrap_or_else(|e| e.into_inner());
+        match v.state(of) {
+            Ok(st) => {
+                *fi = st.info;
+                STATUS_SUCCESS
+            }
+            Err(s) => s,
+        }
+    })
+}
+
+unsafe extern "C" fn rw_set_file_size(fs: Fs, ctx: *mut c_void, new_size: u64, set_alloc: u8, fi: *mut FileInfo) -> NTSTATUS {
+    guard(|| {
+        let v = vol(fs);
+        let of = &*(ctx as *const OpenFile);
+        let ino = of.ino;
+        let r = v.txn("set file size", |t| {
+            let size = t.inode(ino)?.size;
+            if set_alloc != 0 {
+                // Allocation size below EOF truncates; above EOF preallocates.
+                if new_size < size {
+                    t.truncate(ino, new_size)
+                } else if new_size > size {
+                    t.fallocate(ino, size, new_size - size, true)
+                } else {
+                    Ok(())
+                }
+            } else {
+                t.truncate(ino, new_size)
+            }
+        });
+        if let Err(s) = r {
+            return s;
+        }
+        let _r = v.lock.read().unwrap_or_else(|e| e.into_inner());
+        match v.state(of) {
+            Ok(st) => {
+                *fi = st.info;
+                STATUS_SUCCESS
+            }
+            Err(s) => s,
+        }
+    })
+}
+
+unsafe extern "C" fn rw_can_delete(fs: Fs, ctx: *mut c_void, _name: PWSTR) -> NTSTATUS {
+    guard(|| {
+        let v = vol(fs);
+        let _r = v.lock.read().unwrap_or_else(|e| e.into_inner());
+        let of = &*(ctx as *const OpenFile);
+        if of.ino == ROOT_INO {
+            return STATUS_ACCESS_DENIED;
+        }
+        let inode = match v.state(of) {
+            Ok(st) => st.inode.clone(),
+            Err(s) => return s,
+        };
+        if inode.is_dir() {
+            match v.fs.read_dir(&inode) {
+                Ok(ents) if ents.iter().any(|e| e.name != b"." && e.name != b"..") => return STATUS_DIRECTORY_NOT_EMPTY,
+                Ok(_) => {}
+                Err(e) => return map_err(&e),
+            }
+        }
+        STATUS_SUCCESS
+    })
+}
+
+unsafe extern "C" fn rw_rename(fs: Fs, _ctx: *mut c_void, name: PWSTR, new_name: PWSTR, replace: u8) -> NTSTATUS {
+    guard(|| {
+        let v = vol(fs);
+        let (from, to) = {
+            let _r = v.lock.read().unwrap_or_else(|e| e.into_inner());
+            let from = match v.parent_and_name(wstr(name)) {
+                Ok(x) => x,
+                Err(s) => return s,
+            };
+            // The target keeps exactly the case the caller asked for.
+            let comps: Vec<&[u16]> = wstr(new_name).split(|&c| c == u16::from(b'\\')).filter(|c| !c.is_empty()).collect();
+            let Some((last, parent)) = comps.split_last() else { return STATUS_OBJECT_NAME_INVALID };
+            let p = match v.walk(ROOT_INO, parent.iter().map(|c| Comp::Win(c.to_vec())).collect(), true) {
+                Ok(r) => r.ino,
+                Err(s) => return s,
+            };
+            let Some(leaf) = from_win_name(last) else { return STATUS_OBJECT_NAME_INVALID };
+            (from, (p, leaf))
+        };
+        match v.txn("rename", |t| t.rename(from.0, &from.1, to.0, &to.1, replace != 0)) {
+            Ok(()) => STATUS_SUCCESS,
+            Err(s) => s,
+        }
+    })
+}
+
+unsafe extern "C" fn rw_set_security(_fs: Fs, _ctx: *mut c_void, _si: u32, _sd: *mut c_void) -> NTSTATUS {
+    // Linux permissions are not mapped to Windows ACLs (yet); accept and
+    // ignore ACL changes so copy tools that apply ACLs keep working.
+    STATUS_SUCCESS
 }
 
 #[cfg(test)]

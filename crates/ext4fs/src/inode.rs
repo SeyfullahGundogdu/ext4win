@@ -62,6 +62,12 @@ pub struct Timestamp {
 }
 
 impl Timestamp {
+    /// From a Windows FILETIME (100ns ticks since 1601-01-01).
+    pub fn from_filetime(ft: u64) -> Timestamp {
+        const EPOCH_DIFF: i64 = 11_644_473_600;
+        Timestamp { secs: (ft / 10_000_000) as i64 - EPOCH_DIFF, nsecs: ((ft % 10_000_000) * 100) as u32 }
+    }
+
     /// Convert to a Windows FILETIME (100ns ticks since 1601-01-01).
     pub fn to_filetime(self) -> u64 {
         const EPOCH_DIFF: i64 = 11_644_473_600;

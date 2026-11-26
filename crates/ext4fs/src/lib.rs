@@ -40,7 +40,7 @@ pub use verify::VerifyReport;
 pub use write::Transaction;
 pub use alloc::GroupDesc;
 pub use file::Ext;
-pub use ns::NewInode;
+pub use ns::{NewInode, SetAttr};
 pub use check::CheckReport;
 use superblock::*;
 use util::*;

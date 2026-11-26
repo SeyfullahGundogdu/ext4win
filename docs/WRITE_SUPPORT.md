@@ -91,6 +91,23 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   fsck-lite, whole-tree comparison against ext4-view, a namespace model
   over 250 random rounds, a 10,000-entry htree directory, and a crash sweep
   of a multi-operation transaction (all-or-nothing at 64 crash points).
+* **Phase 6 (metadata): done.** `Transaction::set_attr` (permissions,
+  uid/gid incl. high 16 bits, atime/mtime/crtime with nanoseconds and
+  post-2038 epoch bits; ctime set to now). FILETIME conversion both ways.
+* **Phase 7 (WinFsp read-write): done.** `ext4win mount <image> X: --rw`.
+  Create/mkdir (with allocation-size preallocation trimmed at cleanup),
+  Overwrite, Write (write-to-EOF, constrained paging I/O), SetFileSize,
+  SetBasicInfo (times, read-only attribute <-> write bits), CanDelete +
+  delete-on-cleanup, Rename (replace, case-only), Flush, SetSecurity
+  accepted and ignored. Windows names map back to the exact ext4 bytes.
+  A reader/writer lock keeps readers away from half-checkpointed commits;
+  handles and directory caches refresh after every commit. Validated by
+  scripted sessions on a mounted image (create, append, nested mkdir,
+  20 MB copy with matching hash, overwrite, renames, read-only toggle,
+  timestamps, SetLength, random overwrite, deletes, Unicode names, 300
+  small files, disk-full abort): afterwards checksums, fsck-lite and a full
+  ext4-view walk are all clean. `--stop-file` gives scripts a clean
+  unmount.
 
 ## Phases
 

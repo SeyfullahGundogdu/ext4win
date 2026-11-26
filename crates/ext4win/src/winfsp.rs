@@ -176,6 +176,7 @@ pub mod slot {
     pub const GET_SECURITY: usize = 16;
     pub const SET_SECURITY: usize = 17;
     pub const READ_DIRECTORY: usize = 18;
+    pub const SET_DELETE: usize = 26;
     pub const RESOLVE_REPARSE_POINTS: usize = 19;
     pub const GET_REPARSE_POINT: usize = 20;
     pub const SET_REPARSE_POINT: usize = 21;

@@ -774,3 +774,50 @@ fn now() -> (i64, u32) {
     let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     (d.as_secs() as i64, d.subsec_nanos())
 }
+
+/// Attribute changes for `Transaction::set_attr`. `None` leaves a field alone.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SetAttr {
+    /// Permission bits (the file type is never changed).
+    pub perm: Option<u16>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub atime: Option<crate::Timestamp>,
+    pub mtime: Option<crate::Timestamp>,
+    pub crtime: Option<crate::Timestamp>,
+}
+
+impl<'a> Transaction<'a> {
+    /// chmod/chown/utimes. ctime is set to now, as the kernel does.
+    pub fn set_attr(&mut self, ino: u32, a: SetAttr) -> Result<()> {
+        let inode = self.inode(ino)?;
+        if inode.links_count == 0 {
+            return Err(Error::NotFound);
+        }
+        let (s, ns) = now();
+        self.update_inode(ino, |raw| {
+            if let Some(p) = a.perm {
+                let mode = (le16(raw, 0) & 0xF000) | (p & 0o7777);
+                raw[0..2].copy_from_slice(&mode.to_le_bytes());
+            }
+            if let Some(u) = a.uid {
+                raw[0x02..0x04].copy_from_slice(&(u as u16).to_le_bytes());
+                raw[0x78..0x7A].copy_from_slice(&((u >> 16) as u16).to_le_bytes());
+            }
+            if let Some(g) = a.gid {
+                raw[0x18..0x1A].copy_from_slice(&(g as u16).to_le_bytes());
+                raw[0x7A..0x7C].copy_from_slice(&((g >> 16) as u16).to_le_bytes());
+            }
+            if let Some(t) = a.atime {
+                put_time(raw, 0x08, 0x8C, t.secs, t.nsecs);
+            }
+            if let Some(t) = a.mtime {
+                put_time(raw, 0x10, 0x88, t.secs, t.nsecs);
+            }
+            if let Some(t) = a.crtime {
+                put_time(raw, 0x90, 0x94, t.secs, t.nsecs);
+            }
+            put_time(raw, 0x0C, 0x84, s, ns);
+        })
+    }
+}

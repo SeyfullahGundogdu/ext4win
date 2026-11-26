@@ -30,9 +30,11 @@ MOUNTPOINT: drive letter (X:) or a non-existent directory; default: a free lette
 
 OPTIONS:
   --partition N    partition number for a disk or image
+  --rw             mount read-write (journaled, crash-safe; ext4 with extents)
   --no-journal     do not replay a dirty journal (see the on-disk state as is)
   --follow-symlinks  show symlinks as the files/folders they point to instead of
                      as Windows symbolic links (the default)
+  --stop-file P    unmount cleanly as soon as file P exists (for scripts)
   -v, --verbose    log every failed lookup
 ";
 
@@ -44,12 +46,14 @@ struct Args {
     verbose: bool,
     all: bool,
     follow_symlinks: bool,
+    rw: bool,
+    stop_file: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
     let cmd = it.next().ok_or_else(|| USAGE.to_string())?;
-    let mut a = Args { cmd, pos: Vec::new(), partition: None, no_journal: false, verbose: false, all: false, follow_symlinks: false };
+    let mut a = Args { cmd, pos: Vec::new(), partition: None, no_journal: false, verbose: false, all: false, follow_symlinks: false, rw: false, stop_file: None };
     while let Some(s) = it.next() {
         match s.as_str() {
             "--partition" | "-p" => {
@@ -60,6 +64,8 @@ fn parse_args() -> Result<Args, String> {
             "-v" | "--verbose" => a.verbose = true,
             "--all" => a.all = true,
             "--follow-symlinks" => a.follow_symlinks = true,
+            "--rw" => a.rw = true,
+            "--stop-file" => a.stop_file = Some(it.next().ok_or("--stop-file needs a path")?),
             "-h" | "--help" => return Err(USAGE.to_string()),
             _ if s.starts_with("--") => return Err(format!("unknown option {s}\n\n{USAGE}")),
             _ => a.pos.push(s),
@@ -69,6 +75,16 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn open_fs(a: &Args, spec: &str) -> Result<(Ext4, String), String> {
+    if a.rw && a.cmd == "mount" {
+        let t = disk::open_source_rw(spec, a.partition)?;
+        let w = t.wdev.ok_or("device could not be opened for writing")?;
+        let fs = Ext4::open_rw(w).map_err(|e| format!("{}: {e}", t.description))?;
+        let j = fs.journal_report();
+        if j.needed_recovery && j.transactions > 0 {
+            eprintln!("note: replayed {} journal transactions ({} blocks) to disk before mounting", j.transactions, j.blocks);
+        }
+        return Ok((fs, t.description));
+    }
     let t = disk::open_source(spec, a.partition)?;
     let opts = OpenOptions { replay_journal: !a.no_journal, ..Default::default() };
     let fs = Ext4::open_with(t.dev, &opts).map_err(|e| format!("{}: {e}", t.description))?;
@@ -107,9 +123,9 @@ unsafe extern "system" fn on_ctrl(_t: u32) -> i32 {
     1
 }
 
-fn wait_for_ctrl_c() {
+fn wait_for_ctrl_c(stop_file: Option<&str>) {
     unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) };
-    while !STOP.load(Ordering::SeqCst) {
+    while !STOP.load(Ordering::SeqCst) && !stop_file.is_some_and(|p| std::path::Path::new(p).exists()) {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
@@ -140,17 +156,17 @@ fn cmd_mount(a: &Args) -> Result<(), String> {
             }
             Err(e) => return Err(e),
         };
-        let vol = volume::Volume::new(fs, a.verbose, !a.follow_symlinks)?;
+        let vol = volume::Volume::new(fs, a.verbose, !a.follow_symlinks, a.rw)?;
         let label = vol.label.clone();
         let m = mount::mount(vol, mp.as_deref())?;
-        println!("mounted {desc} ('{label}') read-only at {}", m.mount_point);
+        println!("mounted {desc} ('{label}') {} at {}", if a.rw { "read-write" } else { "read-only" }, m.mount_point);
         mounts.push(m);
     }
     if mounts.is_empty() {
         return Err("nothing mounted".into());
     }
     println!("press Ctrl+C to unmount");
-    wait_for_ctrl_c();
+    wait_for_ctrl_c(a.stop_file.as_deref());
     println!("unmounting...");
     drop(mounts);
     Ok(())

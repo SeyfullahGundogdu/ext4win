@@ -416,7 +416,9 @@ impl<'a> Transaction<'a> {
         let old_size = inode.size;
         let keep = new_size.div_ceil(bs);
         let mut out = Vec::with_capacity(exts.len());
-        if new_size < old_size {
+        // Like ext4_truncate: a shrink *or same-size* truncate also drops
+        // blocks preallocated beyond EOF; growing keeps them.
+        if new_size <= old_size {
             for e in exts {
                 if e.l >= keep {
                     self.free_blocks(e.p, e.len)?;

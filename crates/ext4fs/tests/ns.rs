@@ -460,3 +460,26 @@ fn namespace_ops_are_crash_safe() {
     eprintln!("{w} writes; states {states:?}");
     assert!(states.contains(&0) && states.contains(&1));
 }
+
+#[test]
+fn set_attr_changes_mode_owner_and_times() {
+    let (dev, fs) = open_rw("test_disk1");
+    let f = ino(&fs, "/small_file");
+    let ts = ext4fs::Timestamp { secs: 1_700_000_000, nsecs: 123_456_700 };
+    // Beyond 2038: exercises the epoch bits of the extra timestamp fields.
+    let far = ext4fs::Timestamp { secs: 5_000_000_000, nsecs: 5 };
+    let mut t = fs.begin().unwrap();
+    t.set_attr(f, ext4fs::SetAttr { perm: Some(0o600), uid: Some(70_000), gid: Some(42), mtime: Some(ts), atime: Some(far), ..Default::default() }).unwrap();
+    fs.commit(t).unwrap();
+    let i = fs.read_inode(f).unwrap();
+    assert_eq!(i.mode, 0o100600);
+    assert_eq!((i.uid, i.gid), (70_000, 42));
+    assert_eq!(i.mtime, ts);
+    assert_eq!(i.atime, far);
+    assert_eq!(ext4fs::Timestamp::from_filetime(ts.to_filetime()), ts);
+    assert_clean(&fs, "set_attr");
+    let img = closed(&dev, fs);
+    let view = ext4_view::Ext4::load(Box::new(img)).unwrap();
+    let md = view.metadata("/small_file").unwrap();
+    assert_eq!((md.mode(), md.uid(), md.gid()), (0o600, 70_000, 42));
+}

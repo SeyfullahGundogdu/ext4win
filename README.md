@@ -1,7 +1,8 @@
 # ext4win
 
-Read Linux **ext2 / ext3 / ext4** drives on Windows: browse them in Explorer and
-play, copy or open files with any app. Written in Rust.
+Read (and, experimentally, write) Linux **ext2 / ext3 / ext4** drives on
+Windows: browse them in Explorer and play, copy or open files with any app.
+Written in Rust.
 
 It is a user-mode filesystem on top of [WinFsp](https://winfsp.dev) (the
 Windows equivalent of FUSE), so it needs no unsigned kernel driver and no
@@ -63,11 +64,19 @@ the normal (non-elevated) Explorer too.
   (the same convention as WinFsp, Cygwin and WSL). Dot-files are marked hidden.
 * fscrypt-encrypted directories and files are refused (access denied).
 
+## Writing (experimental)
+
+`mount --rw` enables writes on ext4 filesystems with extents and a journal.
+Every metadata change is journaled (JBD2, crash-safe), file data is written
+in `data=ordered` fashion, and all metadata_csum checksums are maintained.
+See [docs/WRITE_SUPPORT.md](docs/WRITE_SUPPORT.md) for the design, what is
+supported and how it is tested. Only use it on data you have backed up.
+Not writable yet: block-mapped (ext2/ext3-style) files and directories,
+inline-data files, encrypted and casefolded directories; filesystems with
+bigalloc, quota, verity or pending orphans are refused for read-write.
+
 ## Not yet
 
-* **Writing.** The core uses a `BlockDevice` trait and a remap layer, so adding
-  writes later means implementing the allocator, extent and directory updates,
-  and journaling. Until then, every write path returns "media write protected".
 * Mapping Linux permissions to Windows ACLs. Everyone gets read access.
 * Fast-commit journal area, external journal devices, xattrs exposed as EAs.
 

@@ -71,14 +71,18 @@ pub fn mount(vol: Volume, mount_point: Option<&str>) -> Result<Mounted, String> 
     p.VolumeCreationTime = ext4fs::Timestamp { secs: i64::from(sb.mkfs_time), nsecs: 0 }.to_filetime();
     p.VolumeSerialNumber = u32::from_le_bytes(sb.uuid[..4].try_into().unwrap());
     // Read-only media never changes underneath us: cache metadata forever.
-    p.FileInfoTimeout = u32::MAX;
+    // Read-write: every change goes through WinFsp, which keeps its cache
+    // coherent, but keep the timeout short anyway.
+    p.FileInfoTimeout = if vol.rw { 1000 } else { u32::MAX };
     p.Flags = VP_CASE_SENSITIVE_SEARCH
         | VP_CASE_PRESERVED_NAMES
         | VP_UNICODE_ON_DISK
         | VP_PERSISTENT_ACLS
-        | VP_READ_ONLY_VOLUME
         | VP_POST_CLEANUP_WHEN_MODIFIED_ONLY
         | VP_UM_FILE_CONTEXT_IS_USER_CONTEXT2;
+    if !vol.rw {
+        p.Flags |= VP_READ_ONLY_VOLUME;
+    }
     if vol.links {
         p.Flags |= VP_REPARSE_POINTS;
     }
@@ -87,7 +91,7 @@ pub fn mount(vol: Volume, mount_point: Option<&str>) -> Result<Mounted, String> 
 
     let dev = wide_z("WinFsp.Disk");
     let mut fs: Fs = std::ptr::null_mut();
-    let st = unsafe { (api.FspFileSystemCreate)(dev.as_ptr(), &p, interface(), &mut fs) };
+    let st = unsafe { (api.FspFileSystemCreate)(dev.as_ptr(), &p, interface(vol.rw), &mut fs) };
     if st != STATUS_SUCCESS {
         return Err(format!("FspFileSystemCreate failed: NTSTATUS {st:#010x}"));
     }
