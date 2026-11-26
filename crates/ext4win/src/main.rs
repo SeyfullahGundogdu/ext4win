@@ -23,7 +23,7 @@ USAGE:
   ext4win info  <SOURCE>                    show superblock details
   ext4win ls    <SOURCE> [PATH]             list a directory without mounting
   ext4win cat   <SOURCE> <PATH>             write a file to stdout without mounting
-  ext4win verify <SOURCE>                   check every metadata checksum (read-only)
+  ext4win verify <SOURCE>                   check checksums and consistency (read-only)
 
 SOURCE:   disk2p5 | \\\\.\\PhysicalDrive2 --partition 5 | path\\to\\image.img
 MOUNTPOINT: drive letter (X:) or a non-existent directory; default: a free letter
@@ -209,12 +209,28 @@ fn cmd_verify(a: &Args) -> Result<(), String> {
     );
     if r.failures.is_empty() {
         println!("  all checksums OK");
-        Ok(())
-    } else {
-        for f in &r.failures {
-            println!("  BAD: {f}");
+    }
+    // Structural check (block ownership vs bitmaps, counts, links).
+    match fs.check() {
+        Ok(c) => {
+            println!(
+                "consistency: {} inodes in use, {} directories, {} blocks in use",
+                c.inodes_in_use, c.directories, c.blocks_in_use
+            );
+            for n in &c.notes {
+                println!("  note: {n}");
+            }
+            for p in &c.problems {
+                println!("  PROBLEM: {p}");
+            }
+            if c.is_clean() {
+                println!("  no problems found");
+                Ok(())
+            } else {
+                Err(format!("{} problems found", c.problems.len()))
+            }
         }
-        Err(format!("{} checksum failures", r.failures.len()))
+        Err(e) => Err(format!("consistency check could not run: {e}")),
     }
 }
 

@@ -73,6 +73,7 @@ fn map_err(e: &Error) -> NTSTATUS {
         Error::SymlinkLoop => STATUS_REPARSE_POINT_NOT_RESOLVED,
         Error::InvalidInode(_) => STATUS_FILE_CORRUPT_ERROR,
         Error::Encrypted => STATUS_ACCESS_DENIED,
+        Error::NoSpace => STATUS_DISK_FULL,
     }
 }
 

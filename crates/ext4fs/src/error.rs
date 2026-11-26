@@ -22,6 +22,8 @@ pub enum Error {
     InvalidInode(u32),
     /// File contents are encrypted (fscrypt) and cannot be read without a key.
     Encrypted,
+    /// Not enough free blocks or inodes.
+    NoSpace,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -38,6 +40,7 @@ impl fmt::Display for Error {
             Error::SymlinkLoop => write!(f, "too many levels of symbolic links"),
             Error::InvalidInode(n) => write!(f, "invalid inode number {n}"),
             Error::Encrypted => write!(f, "file is encrypted"),
+            Error::NoSpace => write!(f, "no space left on device"),
         }
     }
 }

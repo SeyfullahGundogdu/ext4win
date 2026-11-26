@@ -51,6 +51,16 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   Known limitations: one transaction at a time with 4 flushes per commit
   (slow, but simple and safe); transactions cannot exceed the journal's
   free log space.
+* **Phase 3 (allocators): done.** Group descriptors, lazy bitmap init
+  matching `ext4_init_block_bitmap`, contiguous-first block allocation with
+  root reserve, Orlov-lite inode allocation (directories spread, files near
+  parent), double-free and metadata-free guards, `itable_unused`,
+  bitmap/descriptor/superblock checksums and counters. Superblock counters
+  are recomputed from the groups at rw open, as the kernel does. New inodes
+  are zeroed and checksummed at allocation. `fsck-lite` (`Ext4::check`,
+  `ext4win verify`) is clean on all pristine images; allocation is
+  all-or-nothing under crash sweeps; 150 random alloc/free transactions
+  restore the bitmaps byte for byte.
 
 ## Phases
 

@@ -56,8 +56,10 @@ fn now_secs() -> u32 {
 
 /// A set of block changes that become durable together or not at all.
 pub struct Transaction<'a> {
-    fs: &'a Ext4,
+    pub(crate) fs: &'a Ext4,
     blocks: BTreeMap<u64, Vec<u8>>,
+    /// Transactions are serialized so allocators never race.
+    _lock: std::sync::MutexGuard<'a, ()>,
 }
 
 impl<'a> Transaction<'a> {
@@ -133,9 +135,24 @@ impl Ext4 {
         }
         *fs.jw.lock().unwrap() = Some(JournalWriter::new(info, next_seq)?);
 
+        // Like the kernel at mount: superblock free counters are only kept
+        // lazily, so recompute them from the group descriptors.
+        let (mut free_blocks, mut free_inodes) = (0u64, 0u64);
+        for g in 0..fs.sb.group_count() {
+            let d = fs.group_desc(g)?;
+            free_blocks += u64::from(d.free_blocks);
+            free_inodes += u64::from(d.free_inodes);
+        }
+        let is64 = fs.sb.has_incompat(INCOMPAT_64BIT);
+
         // Mark the filesystem in use, exactly like ext4_setup_super().
         fs.mount_state = fs.sb.state;
         let sb = fs.write_superblock(|raw| {
+            raw[0x0C..0x10].copy_from_slice(&(free_blocks as u32).to_le_bytes());
+            if is64 {
+                raw[0x158..0x15C].copy_from_slice(&((free_blocks >> 32) as u32).to_le_bytes());
+            }
+            raw[0x10..0x14].copy_from_slice(&(free_inodes as u32).to_le_bytes());
             let state = le16(raw, 0x3A) & !STATE_VALID;
             raw[0x3A..0x3C].copy_from_slice(&state.to_le_bytes());
             let mnt = le16(raw, 0x34).wrapping_add(1);
@@ -249,7 +266,8 @@ impl Ext4 {
         if self.jw.lock().unwrap().is_none() {
             return Err(Error::Unsupported("an earlier write failed; filesystem left for recovery".into()));
         }
-        Ok(Transaction { fs: self, blocks: BTreeMap::new() })
+        let lock = self.txn_lock.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(Transaction { fs: self, blocks: BTreeMap::new(), _lock: lock })
     }
 
     /// Largest number of blocks one transaction may change.

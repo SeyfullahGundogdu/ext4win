@@ -9,7 +9,9 @@
 //! Writing (in progress, see docs/WRITE_SUPPORT.md): read-write opens with
 //! journal recovery, and crash-safe JBD2-journaled metadata transactions.
 
+mod alloc;
 mod cache;
+mod check;
 pub mod checksum;
 pub mod device;
 mod dir;
@@ -34,6 +36,8 @@ pub use inode::{FileType, Inode, Timestamp, ROOT_INO};
 pub use superblock::Superblock;
 pub use verify::VerifyReport;
 pub use write::Transaction;
+pub use alloc::GroupDesc;
+pub use check::CheckReport;
 use superblock::*;
 use util::*;
 
@@ -104,6 +108,8 @@ pub struct Ext4 {
     sb: Superblock,
     block_size: u64,
     inode_tables: Vec<u64>,
+    /// Per group: (block bitmap, inode bitmap) locations.
+    bitmap_locs: Vec<(u64, u64)>,
     overlay: HashMap<u64, Remap>,
     cache: Mutex<BlockCache>,
     journal: JournalReport,
@@ -114,6 +120,7 @@ pub struct Ext4 {
     closed: std::sync::atomic::AtomicBool,
     /// `s_state` when opened read-write; restored on clean close.
     mount_state: u16,
+    txn_lock: Mutex<()>,
 }
 
 impl Ext4 {
@@ -145,6 +152,7 @@ impl Ext4 {
             dev,
             sb,
             inode_tables: Vec::new(),
+            bitmap_locs: Vec::new(),
             overlay: HashMap::new(),
             cache: Mutex::new(BlockCache::new(opts.cache_blocks)),
             journal: JournalReport::default(),
@@ -152,6 +160,7 @@ impl Ext4 {
             jw: Mutex::new(None),
             closed: std::sync::atomic::AtomicBool::new(false),
             mount_state: 0,
+            txn_lock: Mutex::new(()),
         };
         fs.load_group_descriptors()?;
 
@@ -221,6 +230,7 @@ impl Ext4 {
         }
         let dsz = self.sb.desc_size();
         let mut tables = Vec::with_capacity(ngroups as usize);
+        let mut locs = Vec::with_capacity(ngroups as usize);
         let mut cur_blk = u64::MAX;
         let mut buf = vec![0u8; bs as usize];
         for g in 0..ngroups {
@@ -229,14 +239,12 @@ impl Ext4 {
                 self.read_bytes(blk * bs, &mut buf)?;
                 cur_blk = blk;
             }
-            let d = &buf[off..off + dsz as usize];
-            let mut table = u64::from(le32(d, 0x08));
-            if dsz >= 64 {
-                table |= u64::from(le32(d, 0x28)) << 32;
-            }
-            tables.push(table);
+            let d = alloc::GroupDesc::parse(&buf[off..off + dsz as usize]);
+            tables.push(d.inode_table);
+            locs.push((d.block_bitmap, d.inode_bitmap));
         }
         self.inode_tables = tables;
+        self.bitmap_locs = locs;
         Ok(())
     }
 
@@ -501,12 +509,18 @@ impl Ext4 {
 
     /// List a directory, including "." and ".." entries.
     pub fn read_dir(&self, inode: &Inode) -> Result<Vec<DirEntry>> {
-        if !inode.is_dir() {
-            return Err(Error::NotADirectory);
-        }
-        if inode.has_flag(inode::FL_ENCRYPT) {
+        if inode.has_flag(inode::FL_ENCRYPT) && inode.is_dir() {
             // Names are ciphertext without the key; refuse like Linux tools do.
             return Err(Error::Encrypted);
+        }
+        self.read_dir_raw(inode)
+    }
+
+    /// Like `read_dir`, but also lists encrypted directories (names stay
+    /// ciphertext). Used by consistency checks, which only need inode numbers.
+    pub(crate) fn read_dir_raw(&self, inode: &Inode) -> Result<Vec<DirEntry>> {
+        if !inode.is_dir() {
+            return Err(Error::NotADirectory);
         }
         let ftype = self.sb.has_incompat(INCOMPAT_FILETYPE);
         let mut out = Vec::new();
