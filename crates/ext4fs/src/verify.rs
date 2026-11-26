@@ -317,3 +317,44 @@ impl Ext4 {
         Ok(())
     }
 }
+
+// ------------------------------------------------------------- stamping
+
+/// Recompute and store a superblock's checksum.
+pub fn stamp_superblock(raw: &mut [u8]) {
+    let c = compute_superblock(raw);
+    raw[0x3FC..0x400].copy_from_slice(&c.to_le_bytes());
+}
+
+/// Recompute and store an inode's checksum (lo and, if present, hi half).
+pub fn stamp_inode(fs_seed: u32, ino: u32, raw: &mut [u8]) {
+    let c = compute_inode(fs_seed, ino, raw);
+    raw[0x7C..0x7E].copy_from_slice(&(c as u16).to_le_bytes());
+    if inode_has_csum_hi(raw) {
+        raw[0x82..0x84].copy_from_slice(&((c >> 16) as u16).to_le_bytes());
+    }
+}
+
+/// Recompute and store a directory leaf block's tail checksum.
+pub fn stamp_dir_leaf(iseed: u32, block: &mut [u8]) {
+    let c = compute_dir_leaf(iseed, block);
+    let n = block.len();
+    block[n - 4..].copy_from_slice(&c.to_le_bytes());
+}
+
+/// Recompute and store an extent tree block's tail checksum.
+pub fn stamp_extent_block(iseed: u32, block: &mut [u8]) -> bool {
+    match compute_extent_block(iseed, block) {
+        Some((t, c)) => {
+            block[t..t + 4].copy_from_slice(&c.to_le_bytes());
+            true
+        }
+        None => false,
+    }
+}
+
+/// Recompute and store a group descriptor's checksum.
+pub fn stamp_group_desc(kind: CsumKind, uuid: &[u8; 16], group: u32, desc: &mut [u8]) {
+    let c = compute_group_desc(kind, uuid, group, desc);
+    desc[0x1E..0x20].copy_from_slice(&c.to_le_bytes());
+}

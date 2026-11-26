@@ -1,0 +1,398 @@
+//! Read-write opens, crash-safe transactions, journal recovery to disk,
+//! and clean close.
+//!
+//! Commit protocol, one transaction at a time (`data=ordered`-style; file
+//! data writes, added in later phases, go first):
+//!
+//! 1. Write the log: descriptor block(s), block copies, commit block. Flush.
+//! 2. Journal superblock: `s_start = s_first`, `s_sequence = seq`. Flush.
+//!    From here on, a crash is repaired by replaying the transaction.
+//! 3. Checkpoint: write every block to its home location. Flush.
+//! 4. Journal superblock: `s_start = 0`, `s_sequence = seq + 1`. Flush.
+//!
+//! A crash before step 2 is durable leaves the journal empty and every home
+//! block untouched (old state). After it, replay yields the new state. The
+//! journal never holds more than one transaction, so revoke records are
+//! never needed.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use crate::device::{BlockDevice, BlockDeviceMut};
+use crate::error::{corrupt, Error, Result};
+use crate::journal::{JournalInfo, JournalWriter, JBD2_MAGIC};
+use crate::superblock::*;
+use crate::util::*;
+use crate::verify::{self, CsumKind};
+use crate::{Ext4, JournalReport, OpenOptions};
+
+const RO_COMPAT_ORPHAN_PRESENT: u32 = 0x10000;
+const STATE_VALID: u16 = 0x1;
+const STATE_ERROR: u16 = 0x2;
+
+/// Incompatible features whose on-disk rules we follow when writing.
+const RW_INCOMPAT_OK: u32 = INCOMPAT_FILETYPE
+    | INCOMPAT_RECOVER
+    | INCOMPAT_META_BG
+    | INCOMPAT_EXTENTS
+    | INCOMPAT_64BIT
+    | INCOMPAT_FLEX_BG
+    | INCOMPAT_CSUM_SEED
+    | INCOMPAT_LARGEDIR
+    | INCOMPAT_INLINE_DATA
+    | INCOMPAT_ENCRYPT;
+
+/// Read-only-compatible features we keep consistent: sparse_super,
+/// large_file, huge_file, gdt_csum, dir_nlink, extra_isize, metadata_csum.
+const RW_RO_COMPAT_OK: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x40 | RO_COMPAT_METADATA_CSUM;
+
+fn now_secs() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0)
+}
+
+/// A set of block changes that become durable together or not at all.
+pub struct Transaction<'a> {
+    fs: &'a Ext4,
+    blocks: BTreeMap<u64, Vec<u8>>,
+}
+
+impl<'a> Transaction<'a> {
+    /// Current contents of a block as this transaction sees them.
+    pub fn block(&mut self, n: u64) -> Result<&[u8]> {
+        Ok(self.block_mut(n)?)
+    }
+
+    /// A block to modify. The first access copies it from disk.
+    pub fn block_mut(&mut self, n: u64) -> Result<&mut [u8]> {
+        if !self.blocks.contains_key(&n) {
+            self.fs.check_txn_block(n)?;
+            let b = self.fs.block(n)?;
+            self.blocks.insert(n, b.to_vec());
+        }
+        Ok(self.blocks.get_mut(&n).unwrap())
+    }
+
+    /// Modify an on-disk inode; its checksum is restamped afterwards.
+    pub fn update_inode(&mut self, ino: u32, f: impl FnOnce(&mut [u8])) -> Result<()> {
+        let (blk, off) = self.fs.inode_location(ino)?;
+        let isz = usize::from(self.fs.sb.inode_size);
+        let seed = self.fs.csum_seed();
+        let b = self.block_mut(blk)?;
+        let raw = &mut b[off..off + isz];
+        f(raw);
+        if let Some(seed) = seed {
+            verify::stamp_inode(seed, ino, raw);
+        }
+        Ok(())
+    }
+
+    /// Restamp the checksum tail of directory leaf block `blk` owned by
+    /// directory inode `dir_ino` (call after editing entries).
+    pub fn restamp_dir_leaf(&mut self, dir_ino: u32, blk: u64) -> Result<()> {
+        let Some(seed) = self.fs.csum_seed() else { return Ok(()) };
+        let gen = le32(&self.fs.read_inode(dir_ino)?.raw, 0x64);
+        let iseed = verify::inode_seed(seed, dir_ino, gen);
+        let b = self.block_mut(blk)?;
+        if !verify::dir_leaf_has_tail(b) {
+            return corrupt(format!("directory block {blk} has no checksum tail"));
+        }
+        verify::stamp_dir_leaf(iseed, b);
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.blocks.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+}
+
+impl Ext4 {
+    /// Open read-write. Refuses filesystems we cannot keep consistent, and
+    /// replays a dirty journal to disk first, like Linux does on mount.
+    pub fn open_rw(dev: Arc<dyn BlockDeviceMut>) -> Result<Ext4> {
+        let rdev: Arc<dyn BlockDevice> = dev.clone();
+        let mut fs = Ext4::open_with(rdev, &OpenOptions { replay_journal: false, ..Default::default() })?;
+        fs.journal = JournalReport::default();
+        fs.check_writable()?;
+        fs.wdev = Some(dev);
+
+        let mut info = JournalInfo::load(&fs)?.ok_or_else(|| Error::Corrupt("journal superblock missing".into()))?;
+        let mut next_seq = info.sequence;
+        if info.start != 0 {
+            next_seq = fs.recover_to_disk()?;
+            info = JournalInfo::load(&fs)?.ok_or_else(|| Error::Corrupt("journal superblock missing".into()))?;
+        }
+        if info.start != 0 {
+            return corrupt("journal still not empty after recovery");
+        }
+        *fs.jw.lock().unwrap() = Some(JournalWriter::new(info, next_seq)?);
+
+        // Mark the filesystem in use, exactly like ext4_setup_super().
+        fs.mount_state = fs.sb.state;
+        let sb = fs.write_superblock(|raw| {
+            let state = le16(raw, 0x3A) & !STATE_VALID;
+            raw[0x3A..0x3C].copy_from_slice(&state.to_le_bytes());
+            let mnt = le16(raw, 0x34).wrapping_add(1);
+            raw[0x34..0x36].copy_from_slice(&mnt.to_le_bytes());
+            raw[0x2C..0x30].copy_from_slice(&now_secs().to_le_bytes());
+            let inc = le32(raw, 0x60) | INCOMPAT_RECOVER;
+            raw[0x60..0x64].copy_from_slice(&inc.to_le_bytes());
+        })?;
+        fs.sb = sb;
+        Ok(fs)
+    }
+
+    pub fn is_writable(&self) -> bool {
+        self.wdev.is_some() && !self.closed.load(Ordering::SeqCst)
+    }
+
+    fn check_writable(&self) -> Result<()> {
+        let sb = &self.sb;
+        let no = |m: String| Err(Error::Unsupported(format!("cannot open read-write: {m}")));
+        if !sb.has_compat(COMPAT_HAS_JOURNAL) || sb.journal_inum == 0 {
+            return no("filesystem has no (internal) journal, so writes would not be crash-safe".into());
+        }
+        if sb.state & STATE_ERROR != 0 {
+            return no("filesystem is marked as having errors; run e2fsck first".into());
+        }
+        let bad = sb.feature_incompat & !RW_INCOMPAT_OK;
+        if bad != 0 {
+            return no(format!("incompatible features {bad:#x} are not supported for writing"));
+        }
+        // orphan_present is fine when there is in fact nothing to clean up.
+        let mut ro = sb.feature_ro_compat;
+        if ro & RO_COMPAT_ORPHAN_PRESENT != 0 && self.orphan_file_is_empty()? {
+            ro &= !RO_COMPAT_ORPHAN_PRESENT;
+        }
+        let bad = ro & !RW_RO_COMPAT_OK;
+        if bad != 0 {
+            let hint = if bad & RO_COMPAT_ORPHAN_PRESENT != 0 {
+                " (the orphan file has pending deletions; mount once on Linux or run e2fsck)"
+            } else {
+                " (e.g. bigalloc, quota, verity)"
+            };
+            return no(format!("ro_compat features {bad:#x} are not supported for writing{hint}"));
+        }
+        let mut raw = [0u8; 1024];
+        self.read_bytes(SUPERBLOCK_OFFSET, &mut raw)?;
+        if le32(&raw, 0xE8) != 0 {
+            return no("the orphan inode list has pending deletions; mount once on Linux or run e2fsck".into());
+        }
+        Ok(())
+    }
+
+    /// True when the orphan file (orphan_file feature) holds no entries.
+    fn orphan_file_is_empty(&self) -> Result<bool> {
+        let mut raw = [0u8; 1024];
+        self.read_bytes(SUPERBLOCK_OFFSET, &mut raw)?;
+        let ino = le32(&raw, 0x280);
+        if ino == 0 {
+            return Ok(true);
+        }
+        let inode = self.read_inode(ino)?;
+        if inode.size > 64 << 20 {
+            return corrupt("orphan file is implausibly large");
+        }
+        let data = self.read_all(&inode)?;
+        let bs = self.block_size as usize;
+        // Each block: le32 inode numbers, then an 8-byte tail (magic, csum).
+        Ok(data.chunks(bs).all(|b| b.len() < 8 || b[..b.len() - 8].iter().all(|&x| x == 0)))
+    }
+
+    /// The metadata_csum seed, when the filesystem uses metadata_csum.
+    pub fn csum_seed(&self) -> Option<u32> {
+        match self.csum().ok()?.0 {
+            CsumKind::Metadata(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Block number and byte offset of an inode in its inode table.
+    pub fn inode_location(&self, ino: u32) -> Result<(u64, usize)> {
+        if ino == 0 || ino > self.sb.inodes_count {
+            return Err(Error::InvalidInode(ino));
+        }
+        let ipg = self.sb.inodes_per_group;
+        let table = *self.inode_tables.get(((ino - 1) / ipg) as usize).ok_or(Error::InvalidInode(ino))?;
+        let byte = table * self.block_size + u64::from((ino - 1) % ipg) * u64::from(self.sb.inode_size);
+        Ok((byte / self.block_size, (byte % self.block_size) as usize))
+    }
+
+    fn wdev(&self) -> Result<&Arc<dyn BlockDeviceMut>> {
+        match &self.wdev {
+            Some(w) if !self.closed.load(Ordering::SeqCst) => Ok(w),
+            _ => Err(Error::Unsupported("filesystem is not open read-write".into())),
+        }
+    }
+
+    /// Blocks a transaction may not touch: the journal's own log.
+    fn check_txn_block(&self, n: u64) -> Result<()> {
+        if n >= self.sb.blocks_count {
+            return corrupt(format!("block {n} beyond end of filesystem"));
+        }
+        if let Some(jw) = self.jw.lock().unwrap().as_ref() {
+            if jw.info.exts.iter().any(|e| n >= e.physical && n < e.physical + e.len) {
+                return Err(Error::Unsupported(format!("block {n} belongs to the journal")));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn begin(&self) -> Result<Transaction<'_>> {
+        self.wdev()?;
+        if self.jw.lock().unwrap().is_none() {
+            return Err(Error::Unsupported("an earlier write failed; filesystem left for recovery".into()));
+        }
+        Ok(Transaction { fs: self, blocks: BTreeMap::new() })
+    }
+
+    /// Largest number of blocks one transaction may change.
+    pub fn transaction_capacity(&self) -> usize {
+        self.jw.lock().unwrap().as_ref().map_or(0, |j| j.capacity())
+    }
+
+    /// Make a transaction durable (see the module docs for the protocol).
+    pub fn commit(&self, txn: Transaction<'_>) -> Result<()> {
+        let dev = self.wdev()?.clone();
+        let mut guard = self.jw.lock().unwrap();
+        let Some(jw) = guard.as_mut() else {
+            return Err(Error::Unsupported("an earlier write failed; filesystem left for recovery".into()));
+        };
+        if txn.blocks.is_empty() {
+            return Ok(());
+        }
+        let bs = self.block_size;
+        let list: Vec<(u64, &[u8])> = txn.blocks.iter().map(|(&b, d)| (b, d.as_slice())).collect();
+        let seq = jw.next_seq;
+        let log = jw.build(seq, &list)?; // fails cleanly if too big: nothing written yet
+        let jsb = jw.superblock_phys() * bs;
+        let first = jw.info.first;
+
+        let result: Result<()> = (|| {
+            for (p, data) in &log {
+                dev.write_all_at(p * bs, data)?;
+            }
+            dev.flush()?;
+            dev.write_all_at(jsb, &jw.superblock(seq, first))?;
+            dev.flush()?;
+            for &(blk, data) in &list {
+                dev.write_all_at(blk * bs, data)?;
+            }
+            dev.flush()?;
+            dev.write_all_at(jsb, &jw.superblock(seq.wrapping_add(1), 0))?;
+            dev.flush()?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                jw.next_seq = seq.wrapping_add(1);
+                let mut cache = self.cache.lock().unwrap();
+                for (&blk, data) in &txn.blocks {
+                    cache.update(blk, Some(data.clone().into()));
+                }
+                Ok(())
+            }
+            Err(e) => {
+                // State on disk is "old" or "new after replay"; stop writing
+                // and leave the needs_recovery flag set for the next mount.
+                *guard = None;
+                self.cache.lock().unwrap().clear();
+                Err(e)
+            }
+        }
+    }
+
+    /// Replay a dirty journal onto the disk. Returns the next sequence number.
+    fn recover_to_disk(&mut self) -> Result<u32> {
+        let dev = self.wdev()?.clone();
+        let r = crate::journal::replay(self)?;
+        let bs = self.block_size;
+        let mut buf = vec![0u8; bs as usize];
+        let mut blocks: Vec<_> = r.overlay.iter().collect();
+        blocks.sort_by_key(|(b, _)| **b);
+        for (&blk, remap) in blocks {
+            self.dev.read_exact_at(remap.phys * bs, &mut buf)?;
+            if remap.escaped {
+                buf[..4].copy_from_slice(&JBD2_MAGIC.to_be_bytes());
+            }
+            dev.write_all_at(blk * bs, &buf)?;
+        }
+        dev.flush()?;
+        let info = JournalInfo::load(self)?.ok_or_else(|| Error::Corrupt("journal superblock missing".into()))?;
+        let jw = JournalWriter { info, next_seq: r.next_seq };
+        dev.write_all_at(jw.superblock_phys() * bs, &jw.superblock(r.next_seq, 0))?;
+        dev.flush()?;
+
+        self.cache.lock().unwrap().clear();
+        let mut raw = [0u8; 1024];
+        self.read_bytes(SUPERBLOCK_OFFSET, &mut raw)?;
+        self.sb = Superblock::parse(&raw)?;
+        self.block_size = self.sb.block_size();
+        self.load_group_descriptors()?;
+        self.journal = JournalReport {
+            needed_recovery: true,
+            transactions: r.transactions,
+            blocks: r.overlay.len(),
+            warnings: r.warnings,
+        };
+        Ok(r.next_seq)
+    }
+
+    /// Rewrite the primary superblock directly (not journaled): used only
+    /// for the mount/unmount flags, as Linux does.
+    fn write_superblock(&self, f: impl FnOnce(&mut [u8])) -> Result<Superblock> {
+        let dev = self.wdev()?;
+        let mut raw = [0u8; 1024];
+        self.read_bytes(SUPERBLOCK_OFFSET, &mut raw)?;
+        f(&mut raw);
+        raw[0x30..0x34].copy_from_slice(&now_secs().to_le_bytes()); // s_wtime
+        if self.sb.has_ro_compat(RO_COMPAT_METADATA_CSUM) {
+            verify::stamp_superblock(&mut raw);
+        }
+        dev.write_all_at(SUPERBLOCK_OFFSET, &raw)?;
+        dev.flush()?;
+        self.cache.lock().unwrap().update(SUPERBLOCK_OFFSET / self.block_size, None);
+        Superblock::parse(&raw)
+    }
+
+    /// Clean unmount: clear needs_recovery and restore the mount-time state.
+    /// Safe to call more than once; also run on drop.
+    pub fn close(&self) -> Result<()> {
+        if self.wdev.is_none() || self.closed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if self.jw.lock().unwrap().is_none() {
+            self.closed.store(true, Ordering::SeqCst);
+            return Err(Error::Unsupported(
+                "a write failed earlier; the filesystem was left marked for recovery".into(),
+            ));
+        }
+        let state = self.mount_state;
+        // We never add orphans, so a (verified empty) orphan file stays
+        // empty: clear orphan_present like Linux does on unmount.
+        let clear_orphan = self.sb.feature_ro_compat & RO_COMPAT_ORPHAN_PRESENT != 0 && self.orphan_file_is_empty()?;
+        self.write_superblock(|raw| {
+            raw[0x3A..0x3C].copy_from_slice(&state.to_le_bytes());
+            let inc = le32(raw, 0x60) & !INCOMPAT_RECOVER;
+            raw[0x60..0x64].copy_from_slice(&inc.to_le_bytes());
+            if clear_orphan {
+                let ro = le32(raw, 0x64) & !RO_COMPAT_ORPHAN_PRESENT;
+                raw[0x64..0x68].copy_from_slice(&ro.to_le_bytes());
+            }
+        })?;
+        self.closed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+impl Drop for Ext4 {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}

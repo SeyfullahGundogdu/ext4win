@@ -1,11 +1,13 @@
-//! A platform-independent, read-only ext2/ext3/ext4 filesystem reader.
+//! A platform-independent ext2/ext3/ext4 filesystem library.
 //!
-//! Supported: extents and block maps (ext2/3 indirect blocks), 64bit,
+//! Reading: extents and block maps (ext2/3 indirect blocks), 64bit,
 //! flex_bg, meta_bg, sparse_super(2), htree directories (read linearly),
 //! inline data, fast and slow symlinks, holes and unwritten extents,
 //! large/huge files, nanosecond timestamps, and in-memory journal replay
-//! for filesystems that were not cleanly unmounted (the device itself is
-//! never written).
+//! for filesystems that were not cleanly unmounted.
+//!
+//! Writing (in progress, see docs/WRITE_SUPPORT.md): read-write opens with
+//! journal recovery, and crash-safe JBD2-journaled metadata transactions.
 
 mod cache;
 pub mod checksum;
@@ -18,18 +20,20 @@ pub mod partition;
 mod superblock;
 mod util;
 pub mod verify;
+mod write;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use cache::BlockCache;
-pub use device::{AlignedDevice, BlockDevice, FileDevice, SliceDevice};
+pub use device::{AlignedDevice, BlockDevice, BlockDeviceMut, CrashDevice, FileDevice, MemDevice, SliceDevice};
 pub use dir::DirEntry;
 pub use error::{Error, Result};
 use error::corrupt;
 pub use inode::{FileType, Inode, Timestamp, ROOT_INO};
 pub use superblock::Superblock;
 pub use verify::VerifyReport;
+pub use write::Transaction;
 use superblock::*;
 use util::*;
 
@@ -103,6 +107,13 @@ pub struct Ext4 {
     overlay: HashMap<u64, Remap>,
     cache: Mutex<BlockCache>,
     journal: JournalReport,
+    /// Set for read-write opens.
+    wdev: Option<Arc<dyn BlockDeviceMut>>,
+    /// Journal writer; the mutex also serializes commits.
+    jw: Mutex<Option<journal::JournalWriter>>,
+    closed: std::sync::atomic::AtomicBool,
+    /// `s_state` when opened read-write; restored on clean close.
+    mount_state: u16,
 }
 
 impl Ext4 {
@@ -137,17 +148,21 @@ impl Ext4 {
             overlay: HashMap::new(),
             cache: Mutex::new(BlockCache::new(opts.cache_blocks)),
             journal: JournalReport::default(),
+            wdev: None,
+            jw: Mutex::new(None),
+            closed: std::sync::atomic::AtomicBool::new(false),
+            mount_state: 0,
         };
         fs.load_group_descriptors()?;
 
         if fs.sb.has_incompat(INCOMPAT_RECOVER) {
             fs.journal.needed_recovery = true;
             if opts.replay_journal && fs.sb.has_compat(COMPAT_HAS_JOURNAL) && fs.sb.journal_inum != 0 {
-                let (overlay, txns, warnings) = journal::replay(&fs)?;
-                fs.journal.transactions = txns;
-                fs.journal.blocks = overlay.len();
-                fs.journal.warnings = warnings;
-                fs.overlay = overlay;
+                let r = journal::replay(&fs)?;
+                fs.journal.transactions = r.transactions;
+                fs.journal.blocks = r.overlay.len();
+                fs.journal.warnings = r.warnings;
+                fs.overlay = r.overlay;
                 fs.cache.lock().unwrap().clear();
                 // Superblock and descriptors may themselves have been journaled.
                 let mut raw = [0u8; 1024];

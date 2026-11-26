@@ -40,6 +40,22 @@ impl BlockCache {
         self.order.push_back(n);
     }
 
+    /// Replace (or drop) a cached block after it was rewritten.
+    pub fn update(&mut self, n: u64, b: Option<Arc<[u8]>>) {
+        match b {
+            Some(b) => {
+                if let Some(e) = self.map.get_mut(&n) {
+                    e.0 = b;
+                } else {
+                    self.insert(n, b);
+                }
+            }
+            None => {
+                self.map.remove(&n);
+            }
+        }
+    }
+
     pub fn clear(&mut self) {
         self.map.clear();
         self.order.clear();

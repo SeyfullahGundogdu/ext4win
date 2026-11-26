@@ -37,6 +37,21 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
 * **Crash testing:** a fault-injecting device drops all writes after the Nth
   one; replay must always give a consistent filesystem.
 
+## Status
+
+* **Phase 1 (checksums): done.** All 12,829 checksums in the test images
+  verify. Extent-tree interior blocks are not covered by any image yet.
+* **Phase 2 (journaled transactions): done.** `Ext4::open_rw`, `begin`,
+  `commit`, `close`. Dirty journals are replayed to disk on rw open, and
+  replay verifies JBD2 checksums. Crash sweeps cut power after every write,
+  both in order and with a randomly reordered/lost write cache, and always
+  find either the old or the new state, consistent before and after
+  recovery. `ext4-view` replays our journals and agrees. Read-write opens are
+  refused with pending orphans (orphan file or `s_last_orphan`).
+  Known limitations: one transaction at a time with 4 flushes per commit
+  (slow, but simple and safe); transactions cannot exceed the journal's
+  free log space.
+
 ## Phases
 
 | # | Phase | Result |
