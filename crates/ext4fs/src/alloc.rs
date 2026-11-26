@@ -436,8 +436,54 @@ impl<'a> Transaction<'a> {
         Ok(out)
     }
 
-    /// Free a run of blocks. Freeing a free block aborts with an error.
+    /// Free a run of blocks. The bitmap changes at commit; until then the
+    /// blocks stay unavailable to this transaction's allocations. Freeing a
+    /// free block (or one already freed here) aborts with an error.
     pub fn free_blocks(&mut self, start: u64, len: u64) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let fs = self.fs;
+        if start < u64::from(fs.sb.first_data_block) || start + len > fs.sb.blocks_count {
+            return corrupt(format!("free of blocks {start}+{len} outside the filesystem"));
+        }
+        if self.pending_frees.iter().any(|&(s, l)| start < s + l && s < start + len) {
+            return corrupt(format!("double free of blocks {start}+{len} in one transaction"));
+        }
+        let mut b = start;
+        while b < start + len {
+            let g = fs.group_of_block(b);
+            let first = fs.group_first_block(g);
+            let end = (first + fs.group_block_count(g)).min(start + len);
+            for (ms, ml) in fs.group_metadata_runs(g)? {
+                if b < ms + ml && ms < end {
+                    return corrupt(format!("refusing to free metadata block {}", b.max(ms)));
+                }
+            }
+            let bm = self.fs.block_bitmap(g)?;
+            let bm = match self.desc(g)? {
+                d if d.flags & BG_BLOCK_UNINIT == 0 => self.block(d.block_bitmap)?.to_vec(),
+                _ => bm,
+            };
+            if let Some(x) = (b..end).find(|&x| !bit(&bm, x - first)) {
+                return corrupt(format!("double free of block {x}"));
+            }
+            b = end;
+        }
+        self.pending_frees.push((start, len));
+        Ok(())
+    }
+
+    /// Release all deferred frees (called by commit).
+    pub(crate) fn apply_pending_frees(&mut self) -> Result<()> {
+        let frees = std::mem::take(&mut self.pending_frees);
+        for (s, l) in frees {
+            self.free_blocks_now(s, l)?;
+        }
+        Ok(())
+    }
+
+    fn free_blocks_now(&mut self, start: u64, len: u64) -> Result<()> {
         let fs = self.fs;
         if start < u64::from(fs.sb.first_data_block) || start + len > fs.sb.blocks_count {
             return corrupt(format!("free of blocks {start}+{len} outside the filesystem"));

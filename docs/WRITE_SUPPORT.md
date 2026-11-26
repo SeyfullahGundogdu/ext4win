@@ -61,6 +61,22 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   `ext4win verify`) is clean on all pristine images; allocation is
   all-or-nothing under crash sweeps; 150 random alloc/free transactions
   restore the bitmaps byte for byte.
+* **Phase 4 (file data): done** for extent-mapped files. `write_file`,
+  `truncate`, `fallocate` (incl. KEEP_SIZE) on `Transaction`. Ordered data
+  (file blocks flushed before the metadata commit; never journaled);
+  frees deferred to commit so a transaction never reuses blocks the
+  committed metadata still references. Extent trees are rebuilt with
+  correct depth (in-inode / leaves / index), node reuse, checksummed
+  tails, 32768/32767 length limits; unwritten extents split exactly on
+  write; holes, partial blocks, EOF gaps and truncated tails read as zeros;
+  `i_blocks`, `i_size`, mtime/ctime (ns) maintained. Verified by a byte
+  model over hundreds of random write/truncate/fallocate rounds, depth-2
+  trees (19 checksummed extent blocks) accepted by ext4-view, collapse
+  back to the inode without leaks, and crash sweeps (append is
+  all-or-nothing). Not yet: writing block-mapped (ext2/3-style) files and
+  inline-data files (refused with Unsupported).
+  Note: ext4-view 0.9.3 ignores the unwritten flag of extents, so it is
+  not used as an oracle for files with preallocated ranges.
 
 ## Phases
 

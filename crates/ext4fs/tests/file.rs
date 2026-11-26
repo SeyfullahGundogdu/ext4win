@@ -1,0 +1,361 @@
+//! Phase 4: file data writes (write, truncate, fallocate) on extent files.
+
+use std::io::Read;
+use std::sync::Arc;
+
+use ext4fs::{CrashDevice, Error, Ext4, MemDevice, OpenOptions};
+
+fn load_image(name: &str) -> Vec<u8> {
+    let path = format!("{}/tests/data/{name}.bin.zst", env!("CARGO_MANIFEST_DIR"));
+    let f = std::fs::File::open(&path).unwrap();
+    let mut dec = ruzstd::StreamingDecoder::new(std::io::BufReader::new(f)).unwrap();
+    let mut out = Vec::new();
+    dec.read_to_end(&mut out).unwrap();
+    out
+}
+
+fn open_rw(name: &str) -> (Arc<MemDevice>, Ext4) {
+    let dev = Arc::new(MemDevice::new(load_image(name)));
+    let fs = Ext4::open_rw(dev.clone()).unwrap();
+    (dev, fs)
+}
+
+fn ino(fs: &Ext4, p: &str) -> u32 {
+    fs.resolve_path(p.as_bytes()).unwrap()
+}
+
+fn content(fs: &Ext4, i: u32) -> Vec<u8> {
+    fs.read_all(&fs.read_inode(i).unwrap()).unwrap()
+}
+
+fn assert_clean(fs: &Ext4, ctx: &str) {
+    let r = fs.check().unwrap();
+    assert!(r.is_clean(), "{ctx}: {:#?}", &r.problems[..r.problems.len().min(20)]);
+}
+
+/// Independent oracle: ext4-view (verifies extent/inode/dir checksums).
+fn oracle(img: Vec<u8>, path: &str) -> Vec<u8> {
+    let fs = ext4_view::Ext4::load(Box::new(img)).unwrap_or_else(|e| panic!("ext4-view load: {e}"));
+    fs.read(path).unwrap_or_else(|e| panic!("ext4-view read {path}: {e}"))
+}
+
+fn closed_image(dev: &MemDevice, fs: Ext4) -> Vec<u8> {
+    fs.close().unwrap();
+    drop(fs);
+    dev.snapshot()
+}
+
+fn pattern(n: usize, seed: u32) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(2654435761).wrapping_add(1);
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        })
+        .collect()
+}
+
+#[test]
+fn overwrite_in_place() {
+    let (dev, fs) = open_rw("test_disk1");
+    let f = ino(&fs, "/small_file");
+    let mut t = fs.begin().unwrap();
+    t.write_file(f, 7, b"WORLD").unwrap();
+    fs.commit(t).unwrap();
+    assert_eq!(content(&fs, f), b"hello, WORLD!");
+    assert_clean(&fs, "overwrite");
+    let img = closed_image(&dev, fs);
+    assert_eq!(oracle(img, "/small_file"), b"hello, WORLD!");
+}
+
+#[test]
+fn append_large_file_and_read_back() {
+    let (dev, fs) = open_rw("test_disk1");
+    let f = ino(&fs, "/empty_file");
+    let data = pattern(3 << 20, 1);
+    // Several transactions, unaligned chunk sizes.
+    let mut off = 0usize;
+    for (i, chunk) in data.chunks(777_777).enumerate() {
+        let mut t = fs.begin().unwrap();
+        t.write_file(f, off as u64, chunk).unwrap();
+        fs.commit(t).unwrap();
+        off += chunk.len();
+        assert_eq!(content(&fs, f), &data[..off], "after chunk {i}");
+    }
+    let inode = fs.read_inode(f).unwrap();
+    assert_eq!(inode.size, data.len() as u64);
+    let ext4fs::FileMap::Extents(e) = fs.file_map(&inode).unwrap() else { panic!() };
+    eprintln!("3 MiB file -> {} extents", e.len());
+    assert!(e.len() <= 8, "too fragmented: {}", e.len());
+    assert_clean(&fs, "append");
+    let img = closed_image(&dev, fs);
+    assert!(oracle(img, "/empty_file") == data, "ext4-view disagrees");
+}
+
+#[test]
+fn deep_extent_tree_grows_and_shrinks() {
+    let (dev, fs) = open_rw("test_disk1");
+    let f = ino(&fs, "/empty_file");
+    let bs = fs.block_size() as usize;
+    let n = 1500usize;
+    let mut model = vec![0u8; (2 * n - 1) * bs];
+    // Every other block: 1500 separate extents -> 18 leaves -> depth 2 on 1 KiB blocks.
+    let mut t = fs.begin().unwrap();
+    for k in 0..n {
+        let b = pattern(bs, k as u32);
+        let off = 2 * k * bs;
+        model[off..off + bs].copy_from_slice(&b);
+        t.write_file(f, off as u64, &b).unwrap();
+    }
+    fs.commit(t).unwrap();
+    let inode = fs.read_inode(f).unwrap();
+    let depth = u16::from_le_bytes([inode.i_block[6], inode.i_block[7]]);
+    eprintln!("{n} extents -> tree depth {depth}");
+    assert!(depth >= 2, "depth {depth}");
+    assert!(content(&fs, f) == model);
+    let v = fs.verify_checksums().unwrap();
+    eprintln!("extent blocks checksummed: {}", v.extent_blocks);
+    assert!(v.extent_blocks > 15 && v.failures.is_empty(), "{:?}", v.failures);
+    assert_clean(&fs, "deep tree");
+    let img = dev.snapshot();
+    assert!(oracle(img, "/empty_file") == model, "ext4-view disagrees on the deep tree");
+
+    // Fill the holes: extents merge, the tree collapses, node blocks are freed.
+    let free_before = fs.free_counts().unwrap().0;
+    let mut t = fs.begin().unwrap();
+    for k in 0..n - 1 {
+        let b = pattern(bs, 100_000 + k as u32);
+        let off = (2 * k + 1) * bs;
+        model[off..off + bs].copy_from_slice(&b);
+        t.write_file(f, off as u64, &b).unwrap();
+    }
+    fs.commit(t).unwrap();
+    assert!(content(&fs, f) == model);
+    assert_clean(&fs, "holes filled");
+    assert!(oracle(dev.snapshot(), "/empty_file") == model);
+
+    // Truncate to 3 blocks: the tree collapses into the inode and every
+    // tree block is freed (the checker would report any leak).
+    let mut t = fs.begin().unwrap();
+    t.truncate(f, 3 * bs as u64).unwrap();
+    fs.commit(t).unwrap();
+    model.truncate(3 * bs);
+    let inode = fs.read_inode(f).unwrap();
+    let depth = u16::from_le_bytes([inode.i_block[6], inode.i_block[7]]);
+    eprintln!("after truncate: depth {depth}, free blocks {} -> {}", free_before, fs.free_counts().unwrap().0);
+    assert_eq!(depth, 0);
+    assert_eq!(inode.blocks_512, 3 * (bs as u64 / 512));
+    assert!(content(&fs, f) == model);
+    assert_clean(&fs, "collapsed tree");
+    let img = closed_image(&dev, fs);
+    assert!(oracle(img, "/empty_file") == model);
+}
+
+#[test]
+fn truncate_shrink_and_grow() {
+    let (dev, fs) = open_rw("test_disk1");
+    let f = ino(&fs, "/empty_file");
+    let data = pattern(50_000, 7);
+    let mut t = fs.begin().unwrap();
+    t.write_file(f, 0, &data).unwrap();
+    fs.commit(t).unwrap();
+    let free_full = fs.free_counts().unwrap().0;
+
+    let mut t = fs.begin().unwrap();
+    t.truncate(f, 10_500).unwrap(); // mid-block
+    fs.commit(t).unwrap();
+    assert_eq!(content(&fs, f), &data[..10_500]);
+    assert!(fs.free_counts().unwrap().0 > free_full);
+    // Grow again: the old tail must read as zeros, not old data.
+    let mut t = fs.begin().unwrap();
+    t.truncate(f, 30_000).unwrap();
+    fs.commit(t).unwrap();
+    let c = content(&fs, f);
+    assert_eq!(&c[..10_500], &data[..10_500]);
+    assert!(c[10_500..].iter().all(|&b| b == 0), "grown region not zero");
+    // Writing past EOF leaves a zero gap too.
+    let mut t = fs.begin().unwrap();
+    t.write_file(f, 40_000, b"end").unwrap();
+    fs.commit(t).unwrap();
+    let c = content(&fs, f);
+    assert_eq!(c.len(), 40_003);
+    assert!(c[10_500..40_000].iter().all(|&b| b == 0));
+    assert_clean(&fs, "truncate");
+    let mut t = fs.begin().unwrap();
+    t.truncate(f, 0).unwrap();
+    fs.commit(t).unwrap();
+    assert_eq!(content(&fs, f), b"");
+    assert_eq!(fs.read_inode(f).unwrap().blocks_512, 0);
+    assert_clean(&fs, "truncate to zero");
+    let img = closed_image(&dev, fs);
+    assert_eq!(oracle(img, "/empty_file"), b"");
+}
+
+#[test]
+fn fallocate_and_unwritten_conversion() {
+    let (dev, fs) = open_rw("test_disk1");
+    let f = ino(&fs, "/empty_file");
+    let mut t = fs.begin().unwrap();
+    t.fallocate(f, 0, 64 * 1024, false).unwrap();
+    fs.commit(t).unwrap();
+    assert_eq!(content(&fs, f), vec![0u8; 65536]);
+    // Write into the middle: splits the unwritten extent in three.
+    let mut t = fs.begin().unwrap();
+    t.write_file(f, 20_000, b"inside").unwrap();
+    fs.commit(t).unwrap();
+    let mut model = vec![0u8; 65536];
+    model[20_000..20_006].copy_from_slice(b"inside");
+    assert_eq!(content(&fs, f), model);
+    let inode = fs.read_inode(f).unwrap();
+    let ext4fs::FileMap::Extents(e) = fs.file_map(&inode).unwrap() else { panic!() };
+    eprintln!("after write into unwritten range: {e:?}");
+    assert_eq!(e.iter().filter(|x| x.uninit).count(), 2);
+    // KEEP_SIZE preallocation beyond EOF does not change the size.
+    let mut t = fs.begin().unwrap();
+    t.fallocate(f, 65536, 32 * 1024, true).unwrap();
+    fs.commit(t).unwrap();
+    assert_eq!(fs.read_inode(f).unwrap().size, 65536);
+    assert_clean(&fs, "fallocate");
+    let img = closed_image(&dev, fs);
+    assert_eq!(oracle(img, "/empty_file"), model);
+}
+
+#[test]
+fn random_writes_and_truncates_match_model_and_ext4_view() {
+    random_ops(false);
+}
+
+/// With preallocation too. ext4-view 0.9.3 ignores the "unwritten" bit of
+/// extents (it reads the raw blocks instead of zeros), so it cannot be the
+/// oracle here; the model and fsck-lite still check everything.
+#[test]
+fn random_ops_with_fallocate_match_model() {
+    random_ops(true);
+}
+
+fn random_ops(with_fallocate: bool) {
+    let (dev, fs) = open_rw("test_disk1");
+    let files = [ino(&fs, "/empty_file"), ino(&fs, "/small_file")];
+    let mut models: Vec<Vec<u8>> = files.iter().map(|&f| content(&fs, f)).collect();
+    let mut rng = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = move |n: u64| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng % n.max(1)
+    };
+    for round in 0..300 {
+        let mut t = fs.begin().unwrap();
+        for _ in 0..1 + next(3) {
+            let k = next(2) as usize;
+            let (f, m) = (files[k], &mut models[k]);
+            let op = if with_fallocate { next(10) } else { next(8) };
+            match op {
+                0..=5 => {
+                    let off = next(600_000) as usize;
+                    let len = 1 + next(20_000) as usize;
+                    let d = pattern(len, round * 10 + k as u32);
+                    t.write_file(f, off as u64, &d).unwrap();
+                    if m.len() < off + len {
+                        m.resize(off + len, 0);
+                    }
+                    m[off..off + len].copy_from_slice(&d);
+                }
+                6..=7 => {
+                    let n = next(650_000) as usize;
+                    t.truncate(f, n as u64).unwrap();
+                    m.resize(n, 0);
+                }
+                _ => {
+                    let off = next(600_000);
+                    let len = 1 + next(40_000);
+                    let keep = next(2) == 0;
+                    t.fallocate(f, off, len, keep).unwrap();
+                    if !keep && (m.len() as u64) < off + len {
+                        m.resize((off + len) as usize, 0);
+                    }
+                }
+            }
+        }
+        fs.commit(t).unwrap();
+        for (k, &f) in files.iter().enumerate() {
+            assert!(content(&fs, f) == models[k], "round {round}: file {k} differs from model");
+        }
+        if round % 60 == 59 {
+            assert_clean(&fs, &format!("round {round}"));
+        }
+    }
+    assert_clean(&fs, "after random ops");
+    let img = closed_image(&dev, fs);
+    if !with_fallocate {
+        let o = oracle(img.clone(), "/empty_file");
+        if o != models[0] {
+            let fs = Ext4::open(Arc::new(img.clone())).unwrap();
+            let inode = fs.read_inode(files[0]).unwrap();
+            let ext4fs::FileMap::Extents(e) = fs.file_map(&inode).unwrap() else { panic!() };
+            let first = o.iter().zip(models[0].iter()).position(|(a, b)| a != b);
+            let bs = fs.block_size() as usize;
+            panic!(
+                "ext4-view len {} vs model {}; first diff at {:?} (block {:?}); size {}; depth {}; extents ({}): {:?}",
+                o.len(), models[0].len(), first, first.map(|x| x / bs), inode.size,
+                u16::from_le_bytes([inode.i_block[6], inode.i_block[7]]), e.len(),
+                e.iter().filter(|x| first.is_some_and(|f| (f / bs) as u64 >= x.logical.saturating_sub(2) && ((f / bs) as u64) < x.logical + x.len + 2)).collect::<Vec<_>>()
+            );
+        }
+        assert!(oracle(img, "/small_file") == models[1]);
+    }
+}
+
+#[test]
+fn append_is_crash_safe() {
+    let img = load_image("test_disk1");
+    let data = pattern(200_000, 3);
+    let run = |crash_at: usize| {
+        let dev = Arc::new(CrashDevice::new(img.clone(), crash_at));
+        if let Ok(fs) = Ext4::open_rw(dev.clone()) {
+            let f = fs.resolve_path(b"/empty_file").unwrap();
+            if let Ok(mut t) = fs.begin() {
+                if t.write_file(f, 0, &data).is_ok() {
+                    let _ = fs.commit(t);
+                }
+            }
+            let _ = fs.close();
+        }
+        dev
+    };
+    let w = run(usize::MAX).write_count();
+    let mut seen = Vec::new();
+    for n in 0..=w {
+        for keep_all in [true, false] {
+            let mut flip = false;
+            let out = run(n).power_loss(|_| {
+                flip = !flip;
+                keep_all || flip
+            });
+            let fs = Ext4::open(Arc::new(out)).unwrap();
+            let c = content(&fs, fs.resolve_path(b"/empty_file").unwrap());
+            let state = if c.is_empty() {
+                0
+            } else if c == data {
+                1
+            } else {
+                panic!("crash {n}: torn append ({} bytes)", c.len())
+            };
+            assert_clean(&fs, &format!("crash {n} keep_all={keep_all}"));
+            seen.push(state);
+        }
+    }
+    eprintln!("{w} writes; states: {seen:?}");
+    assert!(seen.contains(&0) && seen.contains(&1));
+}
+
+#[test]
+fn block_mapped_files_are_refused_for_now() {
+    let (_dev, fs) = open_rw("test_disk_ext3");
+    let f = ino(&fs, "/medium_dir/5");
+    let mut t = fs.begin().unwrap();
+    assert!(matches!(t.write_file(f, 0, b"x"), Err(Error::Unsupported(_))));
+    let _ = OpenOptions::default();
+}

@@ -57,7 +57,15 @@ fn now_secs() -> u32 {
 /// A set of block changes that become durable together or not at all.
 pub struct Transaction<'a> {
     pub(crate) fs: &'a Ext4,
+    /// Metadata blocks: journaled.
     blocks: BTreeMap<u64, Vec<u8>>,
+    /// File data blocks: written in place before the metadata commit
+    /// (`data=ordered`), never journaled.
+    data: BTreeMap<u64, Vec<u8>>,
+    /// Block runs freed by this transaction. They are released only at
+    /// commit, so nothing allocated in the same transaction can reuse a
+    /// block the still-committed metadata points to (as jbd2 does).
+    pub(crate) pending_frees: Vec<(u64, u64)>,
     /// Transactions are serialized so allocators never race.
     _lock: std::sync::MutexGuard<'a, ()>,
 }
@@ -106,11 +114,33 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
+    /// Stage a file data block (whole block) for ordered write-back.
+    pub(crate) fn put_data(&mut self, n: u64, content: Vec<u8>) -> Result<()> {
+        if self.blocks.contains_key(&n) {
+            return corrupt(format!("block {n} used as both metadata and data in one transaction"));
+        }
+        self.fs.check_txn_block(n)?;
+        debug_assert_eq!(content.len() as u64, self.fs.block_size);
+        self.data.insert(n, content);
+        Ok(())
+    }
+
+    /// Current contents of a file data block, as this transaction sees it.
+    pub(crate) fn data_block(&self, n: u64) -> Result<Vec<u8>> {
+        if let Some(d) = self.data.get(&n) {
+            return Ok(d.clone());
+        }
+        let mut b = vec![0u8; self.fs.block_size as usize];
+        self.fs.read_bytes(n * self.fs.block_size, &mut b)?;
+        Ok(b)
+    }
+
+    /// Metadata blocks changed so far.
     pub fn len(&self) -> usize {
         self.blocks.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.blocks.is_empty()
+        self.blocks.is_empty() && self.data.is_empty() && self.pending_frees.is_empty()
     }
 }
 
@@ -267,7 +297,7 @@ impl Ext4 {
             return Err(Error::Unsupported("an earlier write failed; filesystem left for recovery".into()));
         }
         let lock = self.txn_lock.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(Transaction { fs: self, blocks: BTreeMap::new(), _lock: lock })
+        Ok(Transaction { fs: self, blocks: BTreeMap::new(), data: BTreeMap::new(), pending_frees: Vec::new(), _lock: lock })
     }
 
     /// Largest number of blocks one transaction may change.
@@ -277,15 +307,38 @@ impl Ext4 {
 
     /// Make a transaction durable (see the module docs for the protocol).
     pub fn commit(&self, txn: Transaction<'_>) -> Result<()> {
+        let mut txn = txn;
+        // Deferred frees become bitmap/counter changes inside this commit.
+        txn.apply_pending_frees()?;
         let dev = self.wdev()?.clone();
         let mut guard = self.jw.lock().unwrap();
         let Some(jw) = guard.as_mut() else {
             return Err(Error::Unsupported("an earlier write failed; filesystem left for recovery".into()));
         };
+        let bs = self.block_size;
+        // Ordered data: file contents reach the disk before the metadata
+        // that makes them reachable is committed.
+        if !txn.data.is_empty() {
+            let r: Result<()> = (|| {
+                for (&blk, d) in &txn.data {
+                    dev.write_all_at(blk * bs, d)?;
+                }
+                dev.flush()?;
+                Ok(())
+            })();
+            let mut cache = self.cache.lock().unwrap();
+            for &blk in txn.data.keys() {
+                cache.update(blk, None);
+            }
+            drop(cache);
+            if let Err(e) = r {
+                *guard = None;
+                return Err(e);
+            }
+        }
         if txn.blocks.is_empty() {
             return Ok(());
         }
-        let bs = self.block_size;
         let list: Vec<(u64, &[u8])> = txn.blocks.iter().map(|(&b, d)| (b, d.as_slice())).collect();
         let seq = jw.next_seq;
         let log = jw.build(seq, &list)?; // fails cleanly if too big: nothing written yet
