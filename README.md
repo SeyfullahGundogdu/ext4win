@@ -31,6 +31,8 @@ ext4win mount disk1p2                 # mount disk 1, partition 2 at a free driv
 ext4win mount disk1p2 L:              # ...at L:
 ext4win mount --all                   # every ext partition found
 ext4win mount D:\images\rootfs.img    # an image file
+ext4win mount D:\images\test.img T: --rw   # read-write (experimental, see below)
+ext4win verify D:\images\test.img     # checksums + consistency check
 ext4win info disk1p2                  # superblock details
 ext4win ls   disk1p2 /home/me/Music   # browse without mounting
 ext4win cat  disk1p2 /etc/os-release  # read a file without mounting
