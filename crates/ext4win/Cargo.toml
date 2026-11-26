@@ -1,0 +1,23 @@
+[package]
+name = "ext4win"
+description = "Mount ext2/ext3/ext4 filesystems read-only on Windows via WinFsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ext4win"
+path = "src/main.rs"
+
+[dependencies]
+ext4fs = { path = "../ext4fs" }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+] }

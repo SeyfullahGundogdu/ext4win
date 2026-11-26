@@ -1,0 +1,12 @@
+[package]
+name = "ext4fs"
+description = "Pure-Rust, platform-independent read-only ext2/ext3/ext4 reader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+ruzstd = "0.7"
+ext4-view = "0.9"

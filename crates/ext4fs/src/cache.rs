@@ -1,0 +1,47 @@
+//! A small FIFO-with-second-chance block cache for metadata.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+pub struct BlockCache {
+    map: HashMap<u64, (Arc<[u8]>, bool)>,
+    order: VecDeque<u64>,
+    cap: usize,
+}
+
+impl BlockCache {
+    pub fn new(cap: usize) -> Self {
+        BlockCache { map: HashMap::new(), order: VecDeque::new(), cap: cap.max(16) }
+    }
+
+    pub fn get(&mut self, n: u64) -> Option<Arc<[u8]>> {
+        let e = self.map.get_mut(&n)?;
+        e.1 = true;
+        Some(e.0.clone())
+    }
+
+    pub fn insert(&mut self, n: u64, b: Arc<[u8]>) {
+        if self.map.contains_key(&n) {
+            return;
+        }
+        while self.map.len() >= self.cap {
+            let Some(victim) = self.order.pop_front() else { break };
+            match self.map.get_mut(&victim) {
+                Some(e) if e.1 => {
+                    e.1 = false;
+                    self.order.push_back(victim);
+                }
+                _ => {
+                    self.map.remove(&victim);
+                }
+            }
+        }
+        self.map.insert(n, (b, false));
+        self.order.push_back(n);
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
