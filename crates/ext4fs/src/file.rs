@@ -188,14 +188,14 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
-    fn inode_goal(&self, ino: u32) -> u64 {
+    pub(crate) fn inode_goal(&self, ino: u32) -> u64 {
         let g = u64::from(ino - 1) / u64::from(self.fs.sb.inodes_per_group);
         self.fs.group_first_block(g)
     }
 
     /// Rebuild the extent tree for `exts` and update the inode (size,
     /// i_blocks, times). `old_nodes` are reused or freed.
-    fn store_extents(&mut self, ino: u32, exts: Vec<Ext>, mut old_nodes: Vec<u64>, size: u64) -> Result<()> {
+    pub(crate) fn store_extents(&mut self, ino: u32, exts: Vec<Ext>, mut old_nodes: Vec<u64>, size: u64) -> Result<()> {
         let exts = normalize(exts);
         let fs = self.fs;
         let bs = fs.block_size as usize;

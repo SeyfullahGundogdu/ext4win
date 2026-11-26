@@ -24,6 +24,16 @@ pub enum Error {
     Encrypted,
     /// Not enough free blocks or inodes.
     NoSpace,
+    /// A directory entry with that name already exists.
+    Exists,
+    /// Directory is not empty.
+    NotEmpty,
+    /// The operation needs a non-directory.
+    IsADirectory,
+    /// Invalid file name or argument.
+    InvalidName(String),
+    /// Too many hard links.
+    TooManyLinks,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -41,6 +51,11 @@ impl fmt::Display for Error {
             Error::InvalidInode(n) => write!(f, "invalid inode number {n}"),
             Error::Encrypted => write!(f, "file is encrypted"),
             Error::NoSpace => write!(f, "no space left on device"),
+            Error::Exists => write!(f, "file exists"),
+            Error::NotEmpty => write!(f, "directory not empty"),
+            Error::IsADirectory => write!(f, "is a directory"),
+            Error::InvalidName(m) => write!(f, "invalid argument: {m}"),
+            Error::TooManyLinks => write!(f, "too many links"),
         }
     }
 }

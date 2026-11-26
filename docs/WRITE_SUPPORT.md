@@ -77,6 +77,20 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   inline-data files (refused with Unsupported).
   Note: ext4-view 0.9.3 ignores the unwritten flag of extents, so it is
   not used as an oracle for files with preallocated ranges.
+* **Phase 5 (namespace): done** for extent-mapped directories.
+  `create`, `mkdir`, `symlink` (fast < 60 bytes, else one block), `link`,
+  `unlink`, `rmdir`, `rename` (replace, cross-directory, `..` fix-up,
+  subtree guard), `lookup`, `list_dir` on `Transaction`. Directory blocks
+  are journaled metadata with checksum tails; insertion reuses/splits/grows
+  like namei.c; htree directories are de-indexed into valid linear
+  directories before insertions (index blocks rewritten as empty leaves,
+  EXT4_INDEX_FL cleared), removals keep the index. Kernel link-count rules
+  (dir_nlink overflow to 1), random i_generation, crtime, flag
+  inheritance, xattr-block refcounts on delete. Refused: encrypted,
+  casefold, inline-data and block-mapped directories. Verified with
+  fsck-lite, whole-tree comparison against ext4-view, a namespace model
+  over 250 random rounds, a 10,000-entry htree directory, and a crash sweep
+  of a multi-operation transaction (all-or-nothing at 64 crash points).
 
 ## Phases
 

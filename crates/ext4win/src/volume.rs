@@ -74,6 +74,11 @@ fn map_err(e: &Error) -> NTSTATUS {
         Error::InvalidInode(_) => STATUS_FILE_CORRUPT_ERROR,
         Error::Encrypted => STATUS_ACCESS_DENIED,
         Error::NoSpace => STATUS_DISK_FULL,
+        Error::Exists => STATUS_OBJECT_NAME_COLLISION,
+        Error::NotEmpty => STATUS_DIRECTORY_NOT_EMPTY,
+        Error::IsADirectory => STATUS_FILE_IS_A_DIRECTORY,
+        Error::InvalidName(_) => STATUS_OBJECT_NAME_INVALID,
+        Error::TooManyLinks => STATUS_TOO_MANY_LINKS,
     }
 }
 
