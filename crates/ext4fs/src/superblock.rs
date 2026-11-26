@@ -283,6 +283,7 @@ impl Superblock {
             (0x400, "metadata_csum"),
             (0x1000, "read-only"),
             (0x2000, "project"),
+            (0x4000, "shared_blocks"),
             (0x8000, "verity"),
             (0x10000, "orphan_present"),
         ];

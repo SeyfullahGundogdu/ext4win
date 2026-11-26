@@ -580,12 +580,7 @@ impl Ext4 {
             d.truncate(len);
             return Ok(d);
         }
-        let ea_blocks = if inode.file_acl != 0 { self.block_size / 512 } else { 0 };
-        let fast = if inode.has_flag(inode::FL_EA_INODE) {
-            len < 60
-        } else {
-            inode.blocks_512.saturating_sub(ea_blocks) == 0
-        };
+        let fast = self.is_fast_symlink(inode);
         if fast && !inode.has_flag(inode::FL_EXTENTS) {
             if len > 60 {
                 return corrupt("fast symlink longer than 60 bytes");
@@ -596,6 +591,19 @@ impl Ext4 {
             return corrupt("symlink target too long");
         }
         self.read_all(inode)
+    }
+
+    /// `ext4_inode_is_fast_symlink`: with the ea_inode *feature* the size
+    /// decides; otherwise a symlink with no blocks (besides an xattr block).
+    pub(crate) fn is_fast_symlink(&self, inode: &Inode) -> bool {
+        if !inode.is_symlink() || inode.has_flag(inode::FL_INLINE_DATA) {
+            return false;
+        }
+        if self.sb.has_incompat(INCOMPAT_EA_INODE) {
+            return inode.size > 0 && inode.size < 60;
+        }
+        let ea_blocks = if inode.file_acl != 0 { self.block_size / 512 } else { 0 };
+        inode.blocks_512.saturating_sub(ea_blocks) == 0
     }
 
     /// Resolve an absolute `/`-separated byte path to an inode number,

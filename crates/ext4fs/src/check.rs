@@ -46,6 +46,11 @@ impl Ext4 {
     pub fn check(&self) -> Result<CheckReport> {
         let sb = &self.sb;
         let nblocks = sb.blocks_count;
+        if sb.has_ro_compat(0x200) {
+            return Err(Error::Unsupported("check() does not support bigalloc (cluster) filesystems".into()));
+        }
+        let shared_ok = sb.has_ro_compat(0x4000); // RO_COMPAT_SHARED_BLOCKS
+        let ea_inode_fs = sb.has_incompat(INCOMPAT_EA_INODE);
         if nblocks > 1 << 28 {
             return Err(Error::Unsupported("check() is limited to filesystems of 2^28 blocks".into()));
         }
@@ -77,6 +82,9 @@ impl Ext4 {
             .filter(|&i| i != 0)
             .collect();
         let uninit_bg = sb.has_ro_compat(RO_COMPAT_METADATA_CSUM) || sb.has_ro_compat(RO_COMPAT_GDT_CSUM);
+        // Orphans awaiting cleanup by the kernel/e2fsck: the s_last_orphan
+        // chain (linked through i_dtime) and the orphan file.
+        let orphans = self.pending_orphans(le32(&raw, 0xE8), le32(&raw, 0x280));
 
         let ipg = u64::from(sb.inodes_per_group);
         let mut in_use: HashMap<u32, (bool, u16)> = HashMap::new(); // ino -> (is_dir, links)
@@ -110,11 +118,15 @@ impl Ext4 {
                     problem(&mut r, format!("inode {ino} is marked in use but has no mode (never initialised?)"));
                     continue;
                 }
-                if inode.links_count == 0 {
+                if inode.links_count == 0 && !orphans.contains(&ino) {
                     problem(&mut r, format!("inode {ino} is in use with link count 0 (orphan)"));
                 }
+                // xattr value inodes are referenced from xattrs, not directories.
+                let ea_value_inode = inode.has_flag(crate::inode::FL_EA_INODE);
                 r.inodes_in_use += 1;
-                in_use.insert(ino, (inode.is_dir(), inode.links_count));
+                if !orphans.contains(&ino) && !ea_value_inode {
+                    in_use.insert(ino, (inode.is_dir(), inode.links_count));
+                }
                 if ino == 7 {
                     // resize_inode: the reserved GDT blocks it maps are group
                     // metadata already; it owns only its double-indirect block.
@@ -133,6 +145,7 @@ impl Ext4 {
                         match owner.get_mut(b as usize) {
                             None => problem(&mut r, format!("inode {ino} claims block {b} beyond the end")),
                             Some(o) if *o == 0 => *o = ino,
+                            Some(o) if shared_ok && *o != META => {}
                             Some(o) => {
                                 let who = if *o == META { "filesystem metadata".to_string() } else { format!("inode {o}") };
                                 problem(&mut r, format!("block {b} is claimed by inode {ino} and {who}"));
@@ -148,7 +161,9 @@ impl Ext4 {
                         }
                     }
                     let want = count * (self.block_size / 512);
-                    if inode.blocks_512 != want {
+                    // With ea_inode, xattr value inodes' blocks are charged to
+                    // the owner's i_blocks too; not modelled here.
+                    if inode.blocks_512 != want && !ea_inode_fs && !shared_ok {
                         problem(&mut r, format!("inode {ino}: i_blocks is {}, owned blocks give {want}", inode.blocks_512));
                     }
                 }
@@ -198,7 +213,8 @@ impl Ext4 {
             }
         }
         for (&ino, &n) in &refs {
-            if !in_use.contains_key(&ino) {
+            // Orphans being truncated are still linked; that is fine.
+            if !in_use.contains_key(&ino) && !orphans.contains(&ino) {
                 problem(&mut r, format!("{n} directory entries point to free or invalid inode {ino}"));
             }
         }
@@ -258,17 +274,41 @@ impl Ext4 {
         Ok(r)
     }
 
+    fn pending_orphans(&self, last_orphan: u32, orphan_file: u32) -> HashSet<u32> {
+        let mut set = HashSet::new();
+        let mut cur = last_orphan;
+        while cur != 0 && set.len() < 1_000_000 && set.insert(cur) {
+            cur = match self.read_inode(cur) {
+                Ok(i) => le32(&i.raw, 0x14), // i_dtime holds the next orphan
+                Err(_) => 0,
+            };
+        }
+        if orphan_file != 0 {
+            if let Ok(i) = self.read_inode(orphan_file) {
+                if let Ok(data) = self.read_all(&i) {
+                    let bs = self.block_size as usize;
+                    for b in data.chunks(bs) {
+                        for w in b[..b.len().saturating_sub(8)].chunks_exact(4) {
+                            let ino = u32::from_le_bytes(w.try_into().unwrap());
+                            if ino != 0 {
+                                set.insert(ino);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        set
+    }
+
     /// (data blocks, mapping-metadata blocks) owned by an inode.
     pub(crate) fn inode_blocks(&self, inode: &Inode) -> Result<(Vec<u64>, Vec<u64>)> {
         let ft = inode.file_type();
         if inode.has_flag(FL_INLINE_DATA) || !matches!(ft, FileType::Regular | FileType::Directory | FileType::Symlink) {
             return Ok((Vec::new(), Vec::new()));
         }
-        if ft == FileType::Symlink && !inode.has_flag(FL_EXTENTS) {
-            let ea = if inode.file_acl != 0 { self.block_size / 512 } else { 0 };
-            if inode.blocks_512.saturating_sub(ea) == 0 {
-                return Ok((Vec::new(), Vec::new())); // fast symlink
-            }
+        if self.is_fast_symlink(inode) {
+            return Ok((Vec::new(), Vec::new()));
         }
         let mut data = Vec::new();
         let mut meta = Vec::new();
@@ -276,7 +316,9 @@ impl Ext4 {
             self.collect_extent_blocks(&inode.i_block, &mut data, &mut meta, 0)?;
         } else {
             let per = self.block_size / 4;
-            let limit = inode.size.div_ceil(self.block_size);
+            // Like e2fsck's block iterator: every mapped block counts, even
+            // past EOF (e.g. an orphan whose truncate is still pending).
+            let limit = u64::MAX;
             for i in 0..15usize {
                 let p = u64::from(le32(&inode.i_block, i * 4));
                 let (level, start) = match i {

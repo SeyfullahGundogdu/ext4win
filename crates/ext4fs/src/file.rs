@@ -91,9 +91,14 @@ fn now() -> (i64, u32) {
 
 /// Store a timestamp (seconds field + optional `_extra` field).
 pub(crate) fn put_time(raw: &mut [u8], base: usize, extra: usize, secs: i64, nsec: u32) {
+    // Fields past the classic 128 bytes (i_crtime, the *_extra words) exist
+    // only when i_extra_isize covers them.
+    let isize = (128 + if raw.len() > 128 { usize::from(le16(raw, 0x80)) } else { 0 }).min(raw.len());
+    if base + 4 > isize {
+        return;
+    }
     raw[base..base + 4].copy_from_slice(&(secs as u32).to_le_bytes());
-    let isize = 128 + if raw.len() > 128 { usize::from(le16(raw, 0x80)) } else { 0 };
-    if extra + 4 <= isize.min(raw.len()) {
+    if extra + 4 <= isize {
         let epoch = ((secs - i64::from(secs as i32)) >> 32) as u32 & 3;
         raw[extra..extra + 4].copy_from_slice(&(epoch | (nsec << 2)).to_le_bytes());
     }
