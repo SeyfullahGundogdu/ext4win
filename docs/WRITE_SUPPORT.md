@@ -119,6 +119,18 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   small files, disk-full abort): afterwards checksums, fsck-lite and a full
   ext4-view walk are all clean. `--stop-file` gives scripts a clean
   unmount.
+* **Group commit (performance): done.** `Ext4::set_group_commit(interval)`
+  batches committed transactions in memory (visible to all reads at once)
+  and writes them as one journal transaction when the interval passes, the
+  group grows large, on `sync()` (FlushFileBuffers) or at close - the
+  kernel's commit-interval model. Blocks freed in a not-yet-durable group
+  are not reusable until it is written (jbd2's rule; crash-tested: an old
+  file is never clobbered by new data after a crash). Crashes leave a
+  consistent filesystem holding a prefix of the groups. `ext4win mount
+  --rw` uses a 1 s interval (`--sync` for per-operation durability).
+  Stress: robocopy of 10,559 files / 370 MB into a fresh 1 GiB mke2fs
+  image: 185 s synchronous, 13 s with group commit; round trip byte-exact,
+  checksums, fsck-lite and an ext4-view walk all clean.
 
 ## Phases
 

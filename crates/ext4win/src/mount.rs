@@ -9,6 +9,7 @@ pub struct Mounted {
     fs: Fs,
     vol: *mut Volume,
     pub mount_point: String,
+    flusher: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)>,
 }
 
 unsafe impl Send for Mounted {}
@@ -97,7 +98,7 @@ pub fn mount(vol: Volume, mount_point: Option<&str>) -> Result<Mounted, String> 
     }
     let vol = Box::into_raw(Box::new(vol));
     unsafe { (*fs).UserContext = vol.cast() };
-    let mut m = Mounted { fs, vol, mount_point: String::new() };
+    let mut m = Mounted { fs, vol, mount_point: String::new(), flusher: None };
 
     // Drive letters go through the Mount Manager ("\\.\X:") when possible so
     // the drive is visible to every session, including non-elevated Explorer.
@@ -127,16 +128,34 @@ pub fn mount(vol: Volume, mount_point: Option<&str>) -> Result<Mounted, String> 
     if st != STATUS_SUCCESS {
         return Err(format!("FspFileSystemStartDispatcher failed: NTSTATUS {st:#010x}"));
     }
+    // Group commit needs a heartbeat to write batches out on time.
+    if unsafe { (*m.vol).rw } {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2 = stop.clone();
+        let vp = m.vol as usize;
+        let h = std::thread::spawn(move || {
+            while !s2.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                // SAFETY: the volume outlives this thread (joined in Drop).
+                unsafe { (*(vp as *const Volume)).flush_tick() };
+            }
+        });
+        m.flusher = Some((stop, h));
+    }
     Ok(m)
 }
 
 impl Drop for Mounted {
     fn drop(&mut self) {
         if let Ok(api) = Api::get() {
-            unsafe {
-                (api.FspFileSystemStopDispatcher)(self.fs);
-                (api.FspFileSystemDelete)(self.fs);
-            }
+            unsafe { (api.FspFileSystemStopDispatcher)(self.fs) };
+        }
+        if let Some((stop, h)) = self.flusher.take() {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = h.join();
+        }
+        if let Ok(api) = Api::get() {
+            unsafe { (api.FspFileSystemDelete)(self.fs) };
         }
         unsafe { drop(Box::from_raw(self.vol)) };
     }

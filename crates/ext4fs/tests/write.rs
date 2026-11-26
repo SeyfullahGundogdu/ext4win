@@ -412,3 +412,137 @@ fn transactions_cannot_touch_the_journal() {
     let mut t = fs.begin().unwrap();
     assert!(t.block_mut(exts[0].physical + 3).is_err());
 }
+
+// ----------------------------------------------------------- group commit
+
+fn ni() -> ext4fs::NewInode {
+    ext4fs::NewInode { mode: 0o644, uid: 0, gid: 0 }
+}
+
+#[test]
+fn group_commit_defers_durability_but_not_visibility() {
+    let dev = Arc::new(MemDevice::new(load_image("test_disk1")));
+    let fs = Ext4::open_rw(dev.clone()).unwrap();
+    fs.set_group_commit(Some(std::time::Duration::from_secs(3600))).unwrap();
+    let before = dev.snapshot();
+    for k in 0..20 {
+        let mut t = fs.begin().unwrap();
+        let f = t.create(ext4fs::ROOT_INO, format!("g{k}").as_bytes(), ni()).unwrap();
+        t.write_file(f, 0, &vec![k as u8; 5000]).unwrap();
+        fs.commit(t).unwrap();
+    }
+    // Visible to this handle (and fully consistent through it)...
+    let f = fs.resolve_path(b"/g7").unwrap();
+    assert_eq!(fs.read_all(&fs.read_inode(f).unwrap()).unwrap(), vec![7u8; 5000]);
+    assert!(fs.check().unwrap().is_clean());
+    // ...but nothing has reached the disk yet.
+    assert!(dev.snapshot() == before, "group commit wrote before sync");
+    fs.sync().unwrap();
+    let durable = Ext4::open(Arc::new(dev.snapshot())).unwrap();
+    assert!(durable.resolve_path(b"/g19").is_ok());
+    assert!(durable.check().unwrap().is_clean());
+    fs.close().unwrap();
+}
+
+#[test]
+fn group_commit_never_reuses_blocks_freed_in_the_open_group() {
+    let img = load_image("test_disk1");
+    // Old file X; in one group: delete X, then create Y with new data.
+    // If Y reused X's blocks before the group is durable, a crash would
+    // leave the (still present) old X pointing at Y's data.
+    let probe = Ext4::open(Arc::new(img.clone())).unwrap();
+    let x = probe.resolve_path(b"/holes").unwrap();
+    let x_data = probe.read_all(&probe.read_inode(x).unwrap()).unwrap();
+    drop(probe);
+    let run = |crash_at: usize| {
+        let dev = Arc::new(CrashDevice::new(img.clone(), crash_at));
+        if let Ok(fs) = Ext4::open_rw(dev.clone()) {
+            fs.set_group_commit(Some(std::time::Duration::from_secs(3600))).unwrap();
+            let r = (|| -> ext4fs::Result<()> {
+                let mut t = fs.begin()?;
+                t.unlink(ext4fs::ROOT_INO, b"holes")?;
+                fs.commit(t)?;
+                let mut t = fs.begin()?;
+                let y = t.create(ext4fs::ROOT_INO, b"y", ni())?;
+                t.write_file(y, 0, &vec![0x5A; 200_000])?;
+                fs.commit(t)?;
+                fs.sync()
+            })();
+            let _ = r;
+            let _ = fs.close();
+        }
+        dev
+    };
+    let w = run(usize::MAX).write_count();
+    let mut states = Vec::new();
+    for n in 0..=w {
+        for keep_all in [true, false] {
+            let mut flip = false;
+            let out = run(n).power_loss(|_| {
+                flip = !flip;
+                keep_all || flip
+            });
+            let fs = Ext4::open(Arc::new(out)).unwrap();
+            let r = fs.check().unwrap();
+            assert!(r.is_clean(), "crash {n}: {:?}", &r.problems[..r.problems.len().min(5)]);
+            match fs.resolve_path(b"/holes") {
+                Ok(i) => {
+                    // Old state: X must be intact.
+                    assert_eq!(fs.read_all(&fs.read_inode(i).unwrap()).unwrap(), x_data, "crash {n}: X clobbered");
+                    assert!(fs.resolve_path(b"/y").is_err());
+                    states.push(0);
+                }
+                Err(_) => {
+                    let y = fs.resolve_path(b"/y").unwrap();
+                    assert_eq!(fs.read_all(&fs.read_inode(y).unwrap()).unwrap(), vec![0x5A; 200_000]);
+                    states.push(1);
+                }
+            }
+        }
+    }
+    eprintln!("{w} writes; states {states:?}");
+    assert!(states.contains(&0) && states.contains(&1));
+}
+
+#[test]
+fn group_commit_crash_gives_a_prefix_of_groups() {
+    let img = load_image("test_disk1");
+    let run = |crash_at: usize| {
+        let dev = Arc::new(CrashDevice::new(img.clone(), crash_at));
+        if let Ok(fs) = Ext4::open_rw(dev.clone()) {
+            fs.set_group_commit(Some(std::time::Duration::from_secs(3600))).unwrap();
+            let _ = (|| -> ext4fs::Result<()> {
+                for k in 0..12 {
+                    let mut t = fs.begin()?;
+                    let f = t.create(ext4fs::ROOT_INO, format!("p{k}").as_bytes(), ni())?;
+                    t.write_file(f, 0, &vec![k as u8; 3000])?;
+                    fs.commit(t)?;
+                    if k == 5 {
+                        fs.sync()?; // group boundary
+                    }
+                }
+                fs.sync()
+            })();
+            let _ = fs.close();
+        }
+        dev
+    };
+    let w = run(usize::MAX).write_count();
+    let mut seen = std::collections::BTreeSet::new();
+    for n in 0..=w {
+        let out = run(n).power_loss(|_| true);
+        let fs = Ext4::open(Arc::new(out)).unwrap();
+        assert!(fs.check().unwrap().is_clean(), "crash {n}");
+        let present: Vec<bool> = (0..12).map(|k| fs.resolve_path(format!("/p{k}").as_bytes()).is_ok()).collect();
+        let count = present.iter().filter(|&&p| p).count();
+        assert!(present.iter().take(count).all(|&p| p), "crash {n}: not a prefix: {present:?}");
+        assert!(count == 0 || count == 6 || count == 12, "crash {n}: {count} files - group boundary not respected");
+        for k in 0..count {
+            let f = fs.resolve_path(format!("/p{k}").as_bytes()).unwrap();
+            assert_eq!(fs.read_all(&fs.read_inode(f).unwrap()).unwrap(), vec![k as u8; 3000]);
+        }
+        seen.insert(count);
+    }
+    eprintln!("{w} writes; outcomes {seen:?}");
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), vec![0, 6, 12]);
+}

@@ -54,6 +54,23 @@ fn now_secs() -> u32 {
         .unwrap_or(0)
 }
 
+/// Changes committed to memory but not yet to disk (group commit).
+#[derive(Default)]
+pub struct GroupState {
+    pub(crate) meta: BTreeMap<u64, Arc<[u8]>>,
+    pub(crate) data: BTreeMap<u64, Arc<[u8]>>,
+    /// Frees are applied only when the group is written, so no block freed
+    /// in a not-yet-durable group can be reused (jbd2's rule).
+    pub(crate) frees: Vec<(u64, u64)>,
+    pub(crate) since: Option<std::time::Instant>,
+}
+
+impl GroupState {
+    fn is_empty(&self) -> bool {
+        self.meta.is_empty() && self.data.is_empty() && self.frees.is_empty()
+    }
+}
+
 /// A set of block changes that become durable together or not at all.
 pub struct Transaction<'a> {
     pub(crate) fs: &'a Ext4,
@@ -67,7 +84,7 @@ pub struct Transaction<'a> {
     /// block the still-committed metadata points to (as jbd2 does).
     pub(crate) pending_frees: Vec<(u64, u64)>,
     /// Transactions are serialized so allocators never race.
-    _lock: std::sync::MutexGuard<'a, ()>,
+    _lock: Option<std::sync::MutexGuard<'a, ()>>,
 }
 
 impl<'a> Transaction<'a> {
@@ -297,7 +314,7 @@ impl Ext4 {
             return Err(Error::Unsupported("an earlier write failed; filesystem left for recovery".into()));
         }
         let lock = self.txn_lock.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(Transaction { fs: self, blocks: BTreeMap::new(), data: BTreeMap::new(), pending_frees: Vec::new(), _lock: lock })
+        Ok(Transaction { fs: self, blocks: BTreeMap::new(), data: BTreeMap::new(), pending_frees: Vec::new(), _lock: Some(lock) })
     }
 
     /// Largest number of blocks one transaction may change.
@@ -305,8 +322,126 @@ impl Ext4 {
         self.jw.lock().unwrap().as_ref().map_or(0, |j| j.capacity())
     }
 
-    /// Make a transaction durable (see the module docs for the protocol).
+    /// Batch commits like the kernel's journal commit interval: committed
+    /// changes are visible immediately but become durable together at most
+    /// `interval` later (or on `sync`, a full group, or close). After a
+    /// crash the filesystem is consistent and reflects a prefix of the
+    /// commits. `None` (the default) makes every commit durable at once.
+    pub fn set_group_commit(&self, interval: Option<std::time::Duration>) -> Result<()> {
+        if interval.is_none() {
+            self.sync()?;
+        }
+        *self.group_cfg.lock().unwrap() = interval;
+        Ok(())
+    }
+
+    /// Commit a transaction: durable now, or batched (see `set_group_commit`).
     pub fn commit(&self, txn: Transaction<'_>) -> Result<()> {
+        let interval = *self.group_cfg.lock().unwrap();
+        let Some(interval) = interval else {
+            return self.commit_now(txn);
+        };
+        let mut txn = txn;
+        let meta = std::mem::take(&mut txn.blocks);
+        let data = std::mem::take(&mut txn.data);
+        let frees = std::mem::take(&mut txn.pending_frees);
+        drop(txn); // release the transaction lock
+        // Keep each group well inside the journal: frees touch bitmaps,
+        // descriptors and the superblock, so leave generous room.
+        let cap = self.transaction_capacity();
+        let incoming = meta.len() + 3 * frees.len() + 8;
+        let current = {
+            let g = self.group.lock().unwrap();
+            g.meta.len() + 3 * g.frees.len() + 8
+        };
+        if current + incoming > cap / 2 {
+            self.sync()?;
+            if incoming > cap / 2 {
+                // Too big to batch: write it on its own, synchronously.
+                let mut t = self.begin()?;
+                t.blocks = meta;
+                t.data = data;
+                t.pending_frees = frees;
+                return self.commit_now(t);
+            }
+        }
+        {
+            let mut g = self.group.lock().unwrap();
+            let mut cache = self.cache.lock().unwrap();
+            for (b, d) in meta {
+                let a: Arc<[u8]> = d.into();
+                cache.update(b, Some(a.clone()));
+                g.meta.insert(b, a);
+            }
+            for (b, d) in data {
+                cache.update(b, None);
+                g.data.insert(b, d.into());
+            }
+            g.frees.extend(frees);
+            g.since.get_or_insert_with(std::time::Instant::now);
+            self.pending_any.store(true, Ordering::SeqCst);
+        }
+        let due = self.group.lock().unwrap().since.is_some_and(|t| t.elapsed() >= interval);
+        if due {
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Write the current group if its interval has passed.
+    pub fn sync_if_due(&self) -> Result<()> {
+        let Some(interval) = *self.group_cfg.lock().unwrap() else { return Ok(()) };
+        let due = self.group.lock().unwrap().since.is_some_and(|t| t.elapsed() >= interval);
+        if due {
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Make every committed change durable now (fsync/FlushFileBuffers).
+    pub fn sync(&self) -> Result<()> {
+        if self.wdev.is_none() {
+            return Ok(());
+        }
+        let _guard = self.txn_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            // Move group -> flushing atomically w.r.t. readers (same lock
+            // order as patch_pending), keeping it visible while written.
+            let mut f = self.flushing.lock().unwrap();
+            let mut g = self.group.lock().unwrap();
+            if g.is_empty() {
+                return Ok(());
+            }
+            *f = std::mem::take(&mut *g);
+        }
+        let (meta, data, frees) = {
+            let f = self.flushing.lock().unwrap();
+            (f.meta.clone(), f.data.clone(), f.frees.clone())
+        };
+        let mut t = Transaction {
+            fs: self,
+            blocks: meta.into_iter().map(|(b, d)| (b, d.to_vec())).collect(),
+            data: BTreeMap::new(),
+            pending_frees: frees.clone(),
+            _lock: None,
+        };
+        // Data of blocks freed in this same group need not be written.
+        let freed = |b: u64| frees.iter().any(|&(s, l)| b >= s && b < s + l);
+        for (b, d) in data {
+            if !freed(b) {
+                t.data.insert(b, d.to_vec());
+            }
+        }
+        let r = self.commit_now(t);
+        *self.flushing.lock().unwrap() = GroupState::default();
+        if self.group.lock().unwrap().is_empty() {
+            self.pending_any.store(false, Ordering::SeqCst);
+        }
+        r
+    }
+
+    /// Make a transaction durable (see the module docs for the protocol).
+    fn commit_now(&self, txn: Transaction<'_>) -> Result<()> {
         let mut txn = txn;
         // Deferred frees become bitmap/counter changes inside this commit.
         txn.apply_pending_frees()?;
@@ -437,6 +572,9 @@ impl Ext4 {
     pub fn close(&self) -> Result<()> {
         if self.wdev.is_none() || self.closed.load(Ordering::SeqCst) {
             return Ok(());
+        }
+        if self.jw.lock().unwrap().is_some() {
+            self.sync()?;
         }
         if self.jw.lock().unwrap().is_none() {
             self.closed.store(true, Ordering::SeqCst);

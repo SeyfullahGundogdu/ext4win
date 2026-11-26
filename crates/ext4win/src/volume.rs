@@ -213,6 +213,14 @@ impl Volume {
         Ok(st)
     }
 
+    /// Background flusher tick: write the batched group if it is due.
+    pub fn flush_tick(&self) {
+        let _w = self.lock.write().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = self.fs.sync_if_due() {
+            eprintln!("[ext4win] background commit failed: {e}");
+        }
+    }
+
     /// Run one change as a committed transaction.
     fn txn<R>(&self, what: &str, f: impl FnOnce(&mut Transaction<'_>) -> ext4fs::Result<R>) -> Result<R, NTSTATUS> {
         if !self.rw {
@@ -1177,11 +1185,18 @@ unsafe extern "C" fn rw_write(
 
 unsafe extern "C" fn rw_flush(fs: Fs, ctx: *mut c_void, fi: *mut FileInfo) -> NTSTATUS {
     guard(|| {
-        // Every change is already committed (and flushed) when it returns.
+        // FlushFileBuffers: make every committed change durable now.
+        let v = vol(fs);
+        {
+            let _w = v.lock.write().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = v.fs.sync() {
+                eprintln!("[ext4win] flush: {e}");
+                return map_err(&e);
+            }
+        }
         if ctx.is_null() {
             return STATUS_SUCCESS;
         }
-        let v = vol(fs);
         let _r = v.lock.read().unwrap_or_else(|e| e.into_inner());
         let of = &*(ctx as *const OpenFile);
         match v.state(of) {

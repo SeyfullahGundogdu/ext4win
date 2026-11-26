@@ -127,6 +127,12 @@ pub struct Ext4 {
     /// `s_state` when opened read-write; restored on clean close.
     mount_state: u16,
     txn_lock: Mutex<()>,
+    /// Group commit: committed-but-not-yet-durable changes (visible to
+    /// every read), and the group currently being written out.
+    pub(crate) group: Mutex<write::GroupState>,
+    pub(crate) flushing: Mutex<write::GroupState>,
+    pub(crate) pending_any: std::sync::atomic::AtomicBool,
+    pub(crate) group_cfg: Mutex<Option<std::time::Duration>>,
 }
 
 impl Ext4 {
@@ -167,6 +173,10 @@ impl Ext4 {
             closed: std::sync::atomic::AtomicBool::new(false),
             mount_state: 0,
             txn_lock: Mutex::new(()),
+            group: Mutex::new(write::GroupState::default()),
+            flushing: Mutex::new(write::GroupState::default()),
+            pending_any: std::sync::atomic::AtomicBool::new(false),
+            group_cfg: Mutex::new(None),
         };
         fs.load_group_descriptors()?;
 
@@ -258,6 +268,39 @@ impl Ext4 {
 
     /// Read raw bytes at a filesystem byte offset, honoring journal replay.
     fn read_bytes(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.read_bytes_disk(offset, buf)?;
+        if self.pending_any.load(std::sync::atomic::Ordering::SeqCst) {
+            self.patch_pending(offset, buf);
+        }
+        Ok(())
+    }
+
+    /// Overlay committed-but-not-yet-durable blocks (group commit).
+    fn patch_pending(&self, offset: u64, buf: &mut [u8]) {
+        let bs = self.block_size;
+        if buf.is_empty() {
+            return;
+        }
+        let first = offset / bs;
+        let last = (offset + buf.len() as u64 - 1) / bs;
+        // One consistent snapshot of both groups (same lock order as
+        // sync): older (flushing) first, newer on top.
+        let f = self.flushing.lock().unwrap();
+        let g = self.group.lock().unwrap();
+        for g in [&*f, &*g] {
+            for map in [&g.data, &g.meta] {
+                for (&blk, content) in map.range(first..=last) {
+                    let bstart = blk * bs;
+                    let s = bstart.max(offset);
+                    let e = (bstart + bs).min(offset + buf.len() as u64);
+                    buf[(s - offset) as usize..(e - offset) as usize]
+                        .copy_from_slice(&content[(s - bstart) as usize..(e - bstart) as usize]);
+                }
+            }
+        }
+    }
+
+    fn read_bytes_disk(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         if self.overlay.is_empty() {
             self.dev.read_exact_at(offset, buf)?;
             return Ok(());
