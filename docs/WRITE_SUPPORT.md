@@ -131,6 +131,15 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   Stress: robocopy of 10,559 files / 370 MB into a fresh 1 GiB mke2fs
   image: 185 s synchronous, 13 s with group commit; round trip byte-exact,
   checksums, fsck-lite and an ext4-view walk all clean.
+* **make_indexed_dir: done.** A full one-block directory on a dir_index
+  filesystem is converted to an htree (entries moved to a new leaf, block 0
+  rebuilt as dx_root with the default hash) before it grows, as the kernel
+  does; verified by the placement check and ext4-view htree lookups.
+* **Crash through the Windows path:** the mount process was killed in the
+  middle of a robocopy; the image replayed cleanly (rw recovery and
+  read-only), checksums and fsck-lite clean, 3,205 files byte-exact, 1
+  in-flight file truncated, 0 corrupted.
+* `scripts/winfsp_rw_smoke.ps1`: the Windows-API smoke test used above.
 
 ## Phases
 

@@ -581,3 +581,32 @@ fn htree_splits_are_crash_safe() {
     eprintln!("{w} writes; states {states:?}");
     assert!(states.contains(&0) && states.contains(&1));
 }
+
+#[test]
+fn growing_directory_becomes_an_htree_like_the_kernel() {
+    let (dev, fs) = open_rw("test_disk1");
+    let mut t = fs.begin().unwrap();
+    let d = t.mkdir(ROOT_INO, b"photos", ND).unwrap();
+    let target = t.create(ROOT_INO, b"photo-target", NI).unwrap();
+    t.write_file(target, 0, b"jpeg").unwrap();
+    fs.commit(t).unwrap();
+    let mut names_added = Vec::new();
+    for batch in 0..6 {
+        let mut t = fs.begin().unwrap();
+        for k in 0..500 {
+            let n = format!("IMG_{batch:02}{k:04}.JPG");
+            t.link(target, d, n.as_bytes()).unwrap();
+            names_added.push(n);
+        }
+        fs.commit(t).unwrap();
+    }
+    let di = fs.read_inode(d).unwrap();
+    assert!(di.has_flag(0x1000), "directory should have been indexed");
+    eprintln!("3000-entry directory: {} bytes, indexed", di.size);
+    assert_clean(&fs, "make_indexed_dir"); // includes hash placement
+    let img = closed(&dev, fs);
+    let view = ext4_view::Ext4::load(Box::new(img)).unwrap();
+    for n in names_added.iter().step_by(61) {
+        assert_eq!(view.read(format!("/photos/{n}").as_str()).unwrap(), b"jpeg", "{n}");
+    }
+}

@@ -391,6 +391,14 @@ impl<'a> Transaction<'a> {
                 }
             }
         }
+        // A full single-block directory on a dir_index filesystem becomes an
+        // htree directory, as the kernel's make_indexed_dir does.
+        if self.make_indexed_dir(dir)? {
+            if self.dx_add_entry(dir, name, ino, ftb)? {
+                return self.touch_dir(dir);
+            }
+            self.deindex(dir)?;
+        }
         // Grow the directory by one block.
         let (lblk, p) = self.dir_append_block(dir)?;
         let tail = self.tail_len();
@@ -398,6 +406,61 @@ impl<'a> Transaction<'a> {
         write_entry(b, 0, bs - tail);
         self.restamp_dir_block(dir, lblk, p)?;
         self.touch_dir(dir)
+    }
+
+    /// make_indexed_dir: turn a full one-block directory into an htree with
+    /// one leaf. Returns false when the directory does not qualify.
+    fn make_indexed_dir(&mut self, dir: u32) -> Result<bool> {
+        let fs = self.fs;
+        let bs = fs.block_size as usize;
+        let d = self.inode(dir)?;
+        if !fs.sb.has_compat(0x20) || d.has_flag(FL_INDEX) || d.size != bs as u64 {
+            return Ok(false);
+        }
+        let blocks = self.dir_blocks(dir)?;
+        let &[(0, root_phys)] = blocks.as_slice() else { return Ok(false) };
+        let raw = self.block(root_phys)?.to_vec();
+        let ft = self.has_filetype();
+        let (mut dot, mut dotdot) = (dir, ROOT_INO);
+        let mut moved: Vec<(u32, u8, Vec<u8>)> = Vec::new();
+        for (off, _, eino, _, n) in self.block_entries(root_phys)? {
+            match n.as_slice() {
+                b"." => dot = eino,
+                b".." => dotdot = eino,
+                _ if eino != 0 => moved.push((eino, if ft { raw[off + 7] } else { 0 }, n)),
+                _ => {}
+            }
+        }
+        // Leaf 1 gets every entry (they fit: block 0 also held "." and "..").
+        let (l1, p1) = self.dir_append_block(dir)?;
+        let mut sbraw = [0u8; 1024];
+        fs.read_bytes(SUPERBLOCK_OFFSET, &mut sbraw)?;
+        let def_hash = sbraw[0xFC];
+        self.update_inode(dir, |raw| {
+            let f = le32(raw, 0x20) | FL_INDEX;
+            raw[0x20..0x24].copy_from_slice(&f.to_le_bytes());
+        })?;
+        self.write_leaf(dir, l1, p1, &moved)?;
+        let (root_limit, _) = self.dx_limits();
+        let b = self.block_mut(root_phys)?;
+        b.fill(0);
+        b[0..4].copy_from_slice(&dot.to_le_bytes());
+        b[4..6].copy_from_slice(&12u16.to_le_bytes());
+        b[6] = 1;
+        b[7] = if ft { 2 } else { 0 };
+        b[8] = b'.';
+        b[12..16].copy_from_slice(&dotdot.to_le_bytes());
+        b[16..18].copy_from_slice(&rec_len_to_disk(bs - 12, bs).to_le_bytes());
+        b[18] = 2;
+        b[19] = if ft { 2 } else { 0 };
+        b[20] = b'.';
+        b[21] = b'.';
+        // dx_root_info: reserved_zero, hash_version, info_length, levels, flags.
+        b[0x1C] = def_hash;
+        b[0x1D] = 8;
+        put_dx_entries(b, 0x20, root_limit, &[(0, l1 as u32)]);
+        self.restamp_dir_block(dir, 0, root_phys)?;
+        Ok(true)
     }
 
     /// Append one empty leaf block to a directory: (logical, physical).
