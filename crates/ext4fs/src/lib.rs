@@ -8,6 +8,7 @@
 //! never written).
 
 mod cache;
+pub mod checksum;
 pub mod device;
 mod dir;
 mod error;
@@ -16,6 +17,7 @@ mod journal;
 pub mod partition;
 mod superblock;
 mod util;
+pub mod verify;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -27,6 +29,7 @@ pub use error::{Error, Result};
 use error::corrupt;
 pub use inode::{FileType, Inode, Timestamp, ROOT_INO};
 pub use superblock::Superblock;
+pub use verify::VerifyReport;
 use superblock::*;
 use util::*;
 
@@ -171,33 +174,46 @@ impl Ext4 {
         &self.journal
     }
 
-    fn load_group_descriptors(&mut self) -> Result<()> {
+    /// Where group `g`'s descriptor lives: (block number, byte offset in it).
+    pub(crate) fn group_desc_location(&self, g: u64) -> (u64, usize) {
         let sb = &self.sb;
+        let dsz = sb.desc_size();
+        let dpb = self.block_size / dsz;
+        let first = u64::from(sb.first_data_block);
+        let blk = if !sb.has_incompat(INCOMPAT_META_BG) || g / dpb < u64::from(sb.first_meta_bg) {
+            first + 1 + g / dpb
+        } else {
+            let first_group = g / dpb * dpb;
+            let base = first_group * u64::from(sb.blocks_per_group) + first;
+            base + u64::from(sb.group_has_super(first_group))
+        };
+        (blk, ((g % dpb) * dsz) as usize)
+    }
+
+    /// Raw bytes of group `g`'s descriptor (`desc_size` long).
+    pub(crate) fn group_desc_raw(&self, g: u64) -> Result<Vec<u8>> {
+        let (blk, off) = self.group_desc_location(g);
+        let mut buf = vec![0u8; self.block_size as usize];
+        self.read_bytes(blk * self.block_size, &mut buf)?;
+        Ok(buf[off..off + self.sb.desc_size() as usize].to_vec())
+    }
+
+    fn load_group_descriptors(&mut self) -> Result<()> {
         let bs = self.block_size;
-        let ngroups = sb.group_count();
+        let ngroups = self.sb.group_count();
         if ngroups > u64::from(u32::MAX) {
             return corrupt("too many block groups");
         }
-        let dsz = sb.desc_size();
-        let dpb = bs / dsz;
-        let first = u64::from(sb.first_data_block);
-        let meta_bg = sb.has_incompat(INCOMPAT_META_BG);
+        let dsz = self.sb.desc_size();
         let mut tables = Vec::with_capacity(ngroups as usize);
         let mut cur_blk = u64::MAX;
         let mut buf = vec![0u8; bs as usize];
         for g in 0..ngroups {
-            let blk = if !meta_bg || g / dpb < u64::from(sb.first_meta_bg) {
-                first + 1 + g / dpb
-            } else {
-                let first_group = g / dpb * dpb;
-                let base = first_group * u64::from(sb.blocks_per_group) + first;
-                base + u64::from(sb.group_has_super(first_group))
-            };
+            let (blk, off) = self.group_desc_location(g);
             if blk != cur_blk {
                 self.read_bytes(blk * bs, &mut buf)?;
                 cur_blk = blk;
             }
-            let off = ((g % dpb) * dsz) as usize;
             let d = &buf[off..off + dsz as usize];
             let mut table = u64::from(le32(d, 0x08));
             if dsz >= 64 {

@@ -23,6 +23,7 @@ USAGE:
   ext4win info  <SOURCE>                    show superblock details
   ext4win ls    <SOURCE> [PATH]             list a directory without mounting
   ext4win cat   <SOURCE> <PATH>             write a file to stdout without mounting
+  ext4win verify <SOURCE>                   check every metadata checksum (read-only)
 
 SOURCE:   disk2p5 | \\\\.\\PhysicalDrive2 --partition 5 | path\\to\\image.img
 MOUNTPOINT: drive letter (X:) or a non-existent directory; default: a free letter
@@ -198,6 +199,25 @@ fn cmd_info(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_verify(a: &Args) -> Result<(), String> {
+    let (fs, desc) = open_fs(a, a.pos.first().ok_or("verify: missing SOURCE")?)?;
+    let r = fs.verify_checksums().map_err(|e| e.to_string())?;
+    println!("{desc}: checksums: {}", r.scheme);
+    println!(
+        "  checked {}: superblock {}, group descriptors {}, bitmaps {}, inodes {}, extent blocks {}, dir blocks {}, htree blocks {}",
+        r.checked(), r.superblock, r.group_descs, r.bitmaps, r.inodes, r.extent_blocks, r.dir_blocks, r.dx_blocks
+    );
+    if r.failures.is_empty() {
+        println!("  all checksums OK");
+        Ok(())
+    } else {
+        for f in &r.failures {
+            println!("  BAD: {f}");
+        }
+        Err(format!("{} checksum failures", r.failures.len()))
+    }
+}
+
 fn cmd_ls(a: &Args) -> Result<(), String> {
     let (fs, _) = open_fs(a, a.pos.first().ok_or("ls: missing SOURCE")?)?;
     let path = a.pos.get(1).map(String::as_str).unwrap_or("/").replace('\\', "/");
@@ -259,6 +279,7 @@ fn main() -> ExitCode {
         "info" => cmd_info(&a),
         "ls" => cmd_ls(&a),
         "cat" => cmd_cat(&a),
+        "verify" => cmd_verify(&a),
         other => Err(format!("unknown command '{other}'\n\n{USAGE}")),
     };
     match r {

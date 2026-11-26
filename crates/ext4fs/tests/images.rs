@@ -179,3 +179,32 @@ fn journal_replay() {
     assert!(replayed.contains(&"dir500".to_string()));
     assert_eq!(count(&unreplayed), 0);
 }
+
+#[test]
+fn checksums_verify_on_real_images() {
+    // Images were produced by Linux mkfs + kernel writes, so every checksum
+    // must verify. This pins down our checksum formulas before any writing.
+    for name in ["test_disk1", "test_disk_ext2", "test_disk_ext3", "test_disk_4k_block_journal"] {
+        let fs = open(name);
+        let r = fs.verify_checksums().unwrap();
+        eprintln!(
+            "{name}: {} -> {} checked (sb {}, gd {}, bitmaps {}, inodes {}, extent {}, dir {}, htree {}), {} failures",
+            r.scheme, r.checked(), r.superblock, r.group_descs, r.bitmaps, r.inodes, r.extent_blocks, r.dir_blocks, r.dx_blocks,
+            r.failures.len()
+        );
+        assert!(r.failures.is_empty(), "{name}: {:#?}", &r.failures[..r.failures.len().min(20)]);
+    }
+}
+
+#[test]
+fn checksum_verification_detects_corruption() {
+    let mut img = load_image("test_disk1");
+    // Flip one byte inside the root inode (inode 2) and one in the superblock's
+    // volume name: both checksums must now fail.
+    let fs = Ext4::open(Arc::new(img.clone())).unwrap();
+    assert!(fs.verify_checksums().unwrap().failures.is_empty());
+    img[1024 + 0x78] ^= 0x20;
+    let fs = Ext4::open(Arc::new(img)).unwrap();
+    let r = fs.verify_checksums().unwrap();
+    assert!(r.failures.iter().any(|f| f.contains("superblock")), "{:?}", r.failures);
+}

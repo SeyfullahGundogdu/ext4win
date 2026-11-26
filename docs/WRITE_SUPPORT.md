@@ -1,0 +1,76 @@
+# Write support: design and plan
+
+Writing ext4 is where a bug stops being "can't read a file" and becomes
+"corrupted someone's disk". So the rules come first, then the plan.
+
+## Ground rules
+
+1. **Read-only stays the default.** Writing needs an explicit `mount --rw`.
+2. **Refuse rather than guess.** A read-write mount is refused when the filesystem:
+   * needs journal recovery (replay must be written to disk first, and that
+     is its own milestone), or has its error flag set;
+   * has `ro_compat` or `incompat` features we don't fully implement for
+     writing: bigalloc, quota, verity, orphan_file present, MMP, ea_inode,
+     casefold, encrypt (inside encrypted dirs);
+   * has no journal (no crash safety). A `--rw-unsafe-no-journal` flag might
+     come later.
+3. **Every metadata change goes through the journal** (JBD2, `data=ordered`):
+   file data first, then the journal transaction (descriptor + metadata
+   copies + commit), and only then checkpoint to the final locations. After a
+   crash at any point, Linux (or our own replay) sees either the old state or
+   the new one.
+4. **Checksums are always correct.** With `metadata_csum`, Linux refuses
+   (or e2fsck "fixes") blocks with bad checksums, so every block we write is
+   re-checksummed. The same code verifies existing checksums on read.
+5. **Test only on images.** Never on the user's real disks.
+
+## Validation strategy
+
+* **Oracle reads:** the `ext4-view` crate verifies checksums and structure,
+  so after every write test we walk the image with it.
+* **Our own `fsck-lite`:** bitmaps match the extent/indirect maps, free
+  counts match the bitmaps, link counts match directory references,
+  checksums verify, and no block is owned twice.
+* **Real e2fsck:** the gold standard, but it isn't available on this Windows
+  box (Android's platform-tools ship `mke2fs` only). Options: a WSL distro,
+  or a CI job on Linux. That decision is for later.
+* **Crash testing:** a fault-injecting device drops all writes after the Nth
+  one; replay must always give a consistent filesystem.
+
+## Phases
+
+| # | Phase | Result |
+|---|---|---|
+| 1 | **Checksums**: crc32c and crc16; superblock, group descriptor, inode, extent-tail, dir-leaf-tail, htree-tail, bitmap checksums. `verify` API. | Every checksum in the real test images verifies. |
+| 2 | **Writable device + transactions**: `BlockDeviceMut`, dirty-block tracking, JBD2 log writer (csum v3), commit, checkpoint, `needs_recovery` flag handling, clean unmount. Replay to disk. | A transaction that rewrites a block survives simulated crashes. |
+| 3 | **Allocators**: block and inode bitmaps, group descriptor and superblock counters, `BLOCK_UNINIT`/`INODE_UNINIT`, flex_bg-aware goal allocation. | Allocate/free round trips keep fsck-lite clean. |
+| 4 | **File data**: overwrite in place, extend (extent insert, leaf split, depth growth), truncate, unwritten-extent conversion, sparse writes. | Hash-equal writes of large/sparse files; ext4-view agrees. |
+| 5 | **Namespace**: create/unlink file, mkdir/rmdir, rename (incl. across dirs), linear and htree directory insert/remove, link counts, `dir_nlink`. | Thousands of create/delete/rename ops keep fsck-lite clean. |
+| 6 | **Metadata**: timestamps, Windows read-only attribute to mode, symlink create, ownership for new files. | |
+| 7 | **WinFsp glue**: Create, Overwrite, Write, SetFileSize, SetBasicInfo, Rename, SetDelete/CanDelete, Cleanup, Flush; `mount --rw`. | Explorer copy/rename/delete on a mounted image. |
+| 8 | **Crash and stress testing**, then real-world validation with e2fsck. | |
+
+## Phase 1 details: checksum formulas (metadata_csum)
+
+`crc32c(seed, data)` below is the kernel's raw CRC32C: no final XOR, with
+the caller passing the seed.
+
+* **fs seed** = `s_checksum_seed` when `metadata_csum_seed` is set, else
+  `crc32c(~0, s_uuid)`.
+* **superblock**: `crc32c(~0, sb[0..0x3FC])`, stored at `0x3FC`.
+* **group descriptor**: `crc32c(seed, le32(group))`, then the descriptor
+  with `bg_checksum` (0x1E) zeroed, over `desc_size` bytes; the low 16 bits
+  are stored. Without metadata_csum but with `gdt_csum`: crc16 over uuid,
+  group and descriptor.
+* **inode seed** = `crc32c(crc32c(fs_seed, le32(ino)), le32(i_generation))`.
+* **inode**: inode seed, then the whole on-disk inode with `i_checksum_lo`
+  (0x7C) and `i_checksum_hi` (0x82, if `extra_isize` covers it) zeroed.
+* **extent block**: inode seed over `12 + 12*eh_max` bytes; the tail
+  follows at that offset.
+* **dir leaf block**: inode seed over `bs - 12`; tail entry `{0, 12, 0, 0xDE, csum}`.
+* **htree node**: inode seed over `count_offset + count*8`, then the 4
+  reserved tail bytes, then 4 zero bytes in place of the checksum; the tail
+  sits at `count_offset + limit*8`. `count_offset` is 32 for the root and 8
+  for interior nodes.
+* **bitmaps**: fs seed over `blocks_per_group/8` or `inodes_per_group/8`;
+  lo/hi 16 bits in the group descriptor.
