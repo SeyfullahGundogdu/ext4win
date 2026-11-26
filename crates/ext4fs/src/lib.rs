@@ -17,6 +17,8 @@ pub mod device;
 mod dir;
 mod error;
 mod file;
+pub mod hash;
+mod htree;
 mod inode;
 mod journal;
 mod ns;

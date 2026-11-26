@@ -352,10 +352,17 @@ impl<'a> Transaction<'a> {
         if self.find_slot(dir, name)?.is_some() {
             return Err(Error::Exists);
         }
-        self.deindex(dir)?;
+        let ftb = if self.has_filetype() { ftype_byte(mode) } else { 0 };
+        if self.inode(dir)?.has_flag(FL_INDEX) {
+            if self.dx_add_entry(dir, name, ino, ftb)? {
+                return self.touch_dir(dir);
+            }
+            // Index cannot take the entry (depth limit, odd layout): fall
+            // back to a valid linear directory.
+            self.deindex(dir)?;
+        }
         let bs = self.fs.block_size as usize;
         let need = entry_size(name.len());
-        let ftb = if self.has_filetype() { ftype_byte(mode) } else { 0 };
         let write_entry = |b: &mut [u8], off: usize, rl: usize| {
             b[off..off + 4].copy_from_slice(&ino.to_le_bytes());
             b[off + 4..off + 6].copy_from_slice(&rec_len_to_disk(rl, bs).to_le_bytes());
@@ -385,20 +392,245 @@ impl<'a> Transaction<'a> {
             }
         }
         // Grow the directory by one block.
-        let size = self.inode(dir)?.size;
-        let lblk = size.div_ceil(bs as u64);
-        let (mut exts, nodes) = self.file_extents(dir)?;
-        let goal = exts.last().map(|e| e.p + e.len).unwrap_or_else(|| self.inode_goal(dir));
-        let (p, _) = self.alloc_blocks(goal, 1)?[0];
-        exts.push(Ext { l: lblk, p, len: 1, uninit: false });
-        self.store_extents(dir, exts, nodes, (lblk + 1) * bs as u64)?;
-        let iseed = self.dir_iseed(dir)?;
-        self.init_empty_dir_block(p, iseed)?;
+        let (lblk, p) = self.dir_append_block(dir)?;
         let tail = self.tail_len();
         let b = self.block_mut(p)?;
         write_entry(b, 0, bs - tail);
         self.restamp_dir_block(dir, lblk, p)?;
         self.touch_dir(dir)
+    }
+
+    /// Append one empty leaf block to a directory: (logical, physical).
+    fn dir_append_block(&mut self, dir: u32) -> Result<(u64, u64)> {
+        let bs = self.fs.block_size;
+        let size = self.inode(dir)?.size;
+        let lblk = size.div_ceil(bs);
+        let (mut exts, nodes) = self.file_extents(dir)?;
+        let goal = exts.last().map(|e| e.p + e.len).unwrap_or_else(|| self.inode_goal(dir));
+        let (p, _) = self.alloc_blocks(goal, 1)?[0];
+        exts.push(Ext { l: lblk, p, len: 1, uninit: false });
+        self.store_extents(dir, exts, nodes, (lblk + 1) * bs)?;
+        let iseed = self.dir_iseed(dir)?;
+        self.init_empty_dir_block(p, iseed)?;
+        Ok((lblk, p))
+    }
+
+    /// Insert into one leaf block if it has room (reuse or split slack).
+    fn leaf_insert(&mut self, dir: u32, lblk: u64, phys: u64, name: &[u8], ino: u32, ftb: u8) -> Result<bool> {
+        let bs = self.fs.block_size as usize;
+        let need = entry_size(name.len());
+        for (off, _, eino, rl, n) in self.block_entries(phys)? {
+            let used = if eino == 0 { 0 } else { entry_size(n.len()) };
+            let at = if eino == 0 && rl >= need && !(lblk == 0 && off == 0) {
+                Some((off, rl))
+            } else if eino != 0 && rl >= used + need {
+                let b = self.block_mut(phys)?;
+                b[off + 4..off + 6].copy_from_slice(&rec_len_to_disk(used, bs).to_le_bytes());
+                Some((off + used, rl - used))
+            } else {
+                None
+            };
+            if let Some((o, r)) = at {
+                let b = self.block_mut(phys)?;
+                b[o..o + 4].copy_from_slice(&ino.to_le_bytes());
+                b[o + 4..o + 6].copy_from_slice(&rec_len_to_disk(r, bs).to_le_bytes());
+                b[o + 6] = name.len() as u8;
+                b[o + 7] = ftb;
+                b[o + 8..o + 8 + name.len()].copy_from_slice(name);
+                let pad_end = (o + entry_size(name.len())).min(o + r);
+                b[o + 8 + name.len()..pad_end].fill(0);
+                self.restamp_dir_block(dir, lblk, phys)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Rewrite a leaf block holding exactly `entries` (ino, ftype, name).
+    fn write_leaf(&mut self, dir: u32, lblk: u64, phys: u64, entries: &[(u32, u8, Vec<u8>)]) -> Result<()> {
+        let bs = self.fs.block_size as usize;
+        let limit = bs - self.tail_len();
+        let iseed = self.dir_iseed(dir)?;
+        self.init_empty_dir_block(phys, iseed)?;
+        let b = self.block_mut(phys)?;
+        let mut off = 0;
+        for (i, (ino, ft, name)) in entries.iter().enumerate() {
+            let size = entry_size(name.len());
+            let rl = if i + 1 == entries.len() { limit - off } else { size };
+            b[off..off + 4].copy_from_slice(&ino.to_le_bytes());
+            b[off + 4..off + 6].copy_from_slice(&rec_len_to_disk(rl, bs).to_le_bytes());
+            b[off + 6] = name.len() as u8;
+            b[off + 7] = *ft;
+            b[off + 8..off + 8 + name.len()].copy_from_slice(name);
+            off += size;
+        }
+        if off > limit {
+            return corrupt("directory leaf overflow while splitting");
+        }
+        self.restamp_dir_block(dir, lblk, phys)
+    }
+
+    fn dx_limits(&self) -> (usize, usize) {
+        let bs = self.fs.block_size as usize;
+        let tail = if self.csum_on() { 8 } else { 0 };
+        ((bs - 0x20 - tail) / 8, (bs - 8 - tail) / 8)
+    }
+
+    /// Write a dx node (interior index block) holding `ents`.
+    fn write_dx_node(&mut self, dir: u32, lblk: u64, phys: u64, ents: &[(u32, u32)]) -> Result<()> {
+        let bs = self.fs.block_size as usize;
+        let (_, limit) = self.dx_limits();
+        let b = self.block_mut(phys)?;
+        b.fill(0);
+        b[4..6].copy_from_slice(&rec_len_to_disk(bs, bs).to_le_bytes());
+        put_dx_entries(b, 8, limit, ents);
+        self.restamp_dir_block(dir, lblk, phys)
+    }
+
+    /// ext4_dx_add_entry: insert through the hash index. Ok(false) means the
+    /// index cannot take it here and the caller should fall back.
+    fn dx_add_entry(&mut self, dir: u32, name: &[u8], ino: u32, ftb: u8) -> Result<bool> {
+        use crate::htree::{dx_entries, hash_params, parse_root};
+        let blocks: std::collections::BTreeMap<u64, u64> = self.dir_blocks(dir)?.into_iter().collect();
+        let Some(&root_phys) = blocks.get(&0) else { return Ok(false) };
+        let root = self.block(root_phys)?.to_vec();
+        let Some(info) = parse_root(&root) else { return Ok(false) };
+        let max_levels = if self.fs.sb.has_incompat(INCOMPAT_LARGEDIR) { 2 } else { 1 };
+        if info.levels > max_levels || info.hash_version > 5 {
+            return Ok(false);
+        }
+        let (seed, uns) = hash_params(self.fs)?;
+        let ver = if info.hash_version <= 2 { info.hash_version + uns } else { info.hash_version };
+        let (hash, _) = crate::hash::dirhash(name, ver, &seed);
+
+        // Descend: frames of (lblk, phys, count_offset, chosen index).
+        let mut frames: Vec<(u64, u64, usize, usize)> = Vec::new();
+        let (mut lblk, mut phys, mut co) = (0u64, root_phys, 0x20usize);
+        let leaf = loop {
+            let b = self.block(phys)?.to_vec();
+            let Some((_, _, ents)) = dx_entries(&b, co) else { return Ok(false) };
+            let idx = ents.partition_point(|&(h, _)| h <= hash).saturating_sub(1);
+            frames.push((lblk, phys, co, idx));
+            let child = u64::from(ents[idx].1);
+            if frames.len() > usize::from(info.levels) {
+                break child;
+            }
+            let Some(&p) = blocks.get(&child) else { return Ok(false) };
+            (lblk, phys, co) = (child, p, 8);
+        };
+        let Some(&leaf_phys) = blocks.get(&leaf) else { return Ok(false) };
+        if self.leaf_insert(dir, leaf, leaf_phys, name, ino, ftb)? {
+            return Ok(true);
+        }
+        if !self.dx_make_room(dir, &mut frames, info.levels, max_levels)? {
+            return Ok(false);
+        }
+
+        // do_split: sort the leaf's entries by hash, move the upper half
+        // (by size) to a new block.
+        let ft = self.has_filetype();
+        let raw = self.block(leaf_phys)?.to_vec();
+        let mut map: Vec<(u32, u32, u8, Vec<u8>)> = Vec::new();
+        for (off, _, eino, _, n) in self.block_entries(leaf_phys)? {
+            if eino != 0 {
+                let t = if ft { raw[off + 7] } else { 0 };
+                map.push((crate::hash::dirhash(&n, ver, &seed).0, eino, t, n));
+            }
+        }
+        map.sort_by_key(|e| e.0);
+        let bs = self.fs.block_size as usize;
+        let count = map.len();
+        let (mut size, mut moved) = (0usize, 0usize);
+        let mut i = count as isize - 1;
+        while i >= 0 {
+            let s = entry_size(map[i as usize].3.len());
+            if size + s / 2 > bs / 2 {
+                break;
+            }
+            size += s;
+            moved += 1;
+            i -= 1;
+        }
+        let split = if i > 0 { count - moved } else { count / 2 };
+        if split == 0 || split >= count {
+            return Ok(false);
+        }
+        let hash2 = map[split].0;
+        let continued = u32::from(hash2 == map[split - 1].0);
+        let (new_lblk, new_phys) = self.dir_append_block(dir)?;
+        let upper: Vec<(u32, u8, Vec<u8>)> = map[split..].iter().map(|e| (e.1, e.2, e.3.clone())).collect();
+        let lower: Vec<(u32, u8, Vec<u8>)> = map[..split].iter().map(|e| (e.1, e.2, e.3.clone())).collect();
+        self.write_leaf(dir, new_lblk, new_phys, &upper)?;
+        self.write_leaf(dir, leaf, leaf_phys, &lower)?;
+        let &(plblk, pphys, pco, pidx) = frames.last().unwrap();
+        self.dx_insert_index(dir, plblk, pphys, pco, pidx, hash2 + continued, new_lblk as u32)?;
+        let (tl, tp) = if hash >= hash2 { (new_lblk, new_phys) } else { (leaf, leaf_phys) };
+        if !self.leaf_insert(dir, tl, tp, name, ino, ftb)? {
+            return corrupt("no room in directory leaf after split");
+        }
+        Ok(true)
+    }
+
+    /// Insert `{hash, block}` after position `idx` of a dx node.
+    #[allow(clippy::too_many_arguments)]
+    fn dx_insert_index(&mut self, dir: u32, lblk: u64, phys: u64, co: usize, idx: usize, hash: u32, block: u32) -> Result<()> {
+        let b = self.block(phys)?.to_vec();
+        let (_, limit, mut ents) = crate::htree::dx_entries(&b, co).ok_or_else(|| Error::Corrupt("bad htree node".into()))?;
+        ents.insert(idx + 1, (hash, block));
+        if ents.len() > limit {
+            return corrupt("htree node overflow");
+        }
+        let bm = self.block_mut(phys)?;
+        put_dx_entries(bm, co, limit, &ents);
+        self.restamp_dir_block(dir, lblk, phys)
+    }
+
+    /// Make sure the leaf's parent index node has a free slot: grow the tree
+    /// by a level (root full, depth 0) or split an interior node.
+    fn dx_make_room(&mut self, dir: u32, frames: &mut Vec<(u64, u64, usize, usize)>, levels: u8, max_levels: u8) -> Result<bool> {
+        let (root_limit, node_limit) = self.dx_limits();
+        let &(plblk, pphys, pco, pidx) = frames.last().unwrap();
+        let pb = self.block(pphys)?.to_vec();
+        let Some((count, limit, ents)) = crate::htree::dx_entries(&pb, pco) else { return Ok(false) };
+        if count < limit {
+            return Ok(true);
+        }
+        if frames.len() == 1 {
+            // Root is full and is the leaves' parent: add an index level.
+            if levels >= max_levels || ents.len() > node_limit {
+                return Ok(false);
+            }
+            let (nl, np) = self.dir_append_block(dir)?;
+            self.write_dx_node(dir, nl, np, &ents)?;
+            let rb = self.block_mut(pphys)?;
+            put_dx_entries(rb, 0x20, root_limit, &[(0, nl as u32)]);
+            rb[0x1E] = levels + 1;
+            self.restamp_dir_block(dir, 0, pphys)?;
+            *frames = vec![(0, pphys, 0x20, 0), (nl, np, 8, pidx)];
+            return Ok(true);
+        }
+        // Interior node full: split it in two and index the new half in
+        // its parent (which must have room; deeper splits fall back).
+        let &(rlblk, rphys, rco, ridx) = &frames[frames.len() - 2];
+        let rb = self.block(rphys)?.to_vec();
+        let Some((rcount, rlimit, _)) = crate::htree::dx_entries(&rb, rco) else { return Ok(false) };
+        if rcount >= rlimit {
+            return Ok(false);
+        }
+        let half = ents.len() / 2;
+        let lower: Vec<(u32, u32)> = ents[..half].to_vec();
+        let mut upper: Vec<(u32, u32)> = ents[half..].to_vec();
+        let split_hash = upper[0].0;
+        upper[0].0 = 0;
+        let (nl, np) = self.dir_append_block(dir)?;
+        self.write_dx_node(dir, nl, np, &upper)?;
+        self.write_dx_node(dir, plblk, pphys, &lower)?;
+        self.dx_insert_index(dir, rlblk, rphys, rco, ridx, split_hash, nl as u32)?;
+        let n = frames.len();
+        if pidx >= half {
+            frames[n - 1] = (nl, np, 8, pidx - half);
+        }
+        Ok(true)
     }
 
     /// Remove the entry `name` from `dir`; returns its inode.
@@ -756,6 +988,20 @@ impl<'a> Transaction<'a> {
             self.inc_dir_links(dst_dir)?;
         }
         Ok(())
+    }
+}
+
+/// Store dx entries (entry 0's hash slot holds limit/count).
+fn put_dx_entries(b: &mut [u8], co: usize, limit: usize, ents: &[(u32, u32)]) {
+    b[co..co + limit * 8].fill(0);
+    b[co..co + 2].copy_from_slice(&(limit as u16).to_le_bytes());
+    b[co + 2..co + 4].copy_from_slice(&(ents.len() as u16).to_le_bytes());
+    for (i, &(h, blk)) in ents.iter().enumerate() {
+        let o = co + i * 8;
+        if i > 0 {
+            b[o..o + 4].copy_from_slice(&h.to_le_bytes());
+        }
+        b[o + 4..o + 8].copy_from_slice(&blk.to_le_bytes());
     }
 }
 

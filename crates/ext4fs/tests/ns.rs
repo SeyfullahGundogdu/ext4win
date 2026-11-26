@@ -236,7 +236,7 @@ fn symlinks_and_hard_links() {
 }
 
 #[test]
-fn inserting_into_an_htree_directory_deindexes_it_validly() {
+fn inserting_into_an_htree_directory_keeps_the_index() {
     let (dev, fs) = open_rw("test_disk1");
     let big = ino(&fs, "/big_dir");
     assert!(fs.read_inode(big).unwrap().has_flag(0x1000));
@@ -245,20 +245,80 @@ fn inserting_into_an_htree_directory_deindexes_it_validly() {
     t.write_file(f, 0, b"hi").unwrap();
     t.unlink(big, b"5000").unwrap();
     fs.commit(t).unwrap();
-    assert!(!fs.read_inode(big).unwrap().has_flag(0x1000));
+    assert!(fs.read_inode(big).unwrap().has_flag(0x1000), "index must be kept");
     let n = names(&fs, "/big_dir");
     assert_eq!(n.len(), 10_000);
     assert!(n.contains(&"newcomer".to_string()) && !n.contains(&"5000".to_string()));
-    assert_eq!(read(&fs, "/big_dir/9999"), b"9999");
-    let v = fs.verify_checksums().unwrap();
-    assert!(v.failures.is_empty(), "{:?}", v.failures);
-    assert_clean(&fs, "after de-index");
+    assert_clean(&fs, "after htree insert"); // includes the hash-placement check
     let img = closed(&dev, fs);
     let view = ext4_view::Ext4::load(Box::new(img)).unwrap();
-    assert_eq!(view.read("/big_dir/newcomer").unwrap(), b"hi");
+    assert_eq!(view.read("/big_dir/newcomer").unwrap(), b"hi"); // htree lookup
     assert_eq!(view.read("/big_dir/1234").unwrap(), b"1234");
     assert!(view.read("/big_dir/5000").is_err());
-    assert_eq!(view.read_dir("/big_dir").unwrap().count(), 10_002);
+}
+
+/// Many insertions: leaf splits, root growth from depth 0 to 1
+/// (medium_dir) and interior-node splits (big_dir), all verified by the
+/// hash-placement check and by ext4-view's htree lookups.
+fn htree_bulk(image: &str, dir: &str, adds: usize, expect_levels_at_least: u8) {
+    let (dev, fs) = open_rw(image);
+    let d = ino(&fs, dir);
+    // Names, not inodes, are what fills an index: hard links to one file.
+    let mut t = fs.begin().unwrap();
+    let target = t.create(ROOT_INO, b"link-target", NI).unwrap();
+    t.write_file(target, 0, b"linked").unwrap();
+    fs.commit(t).unwrap();
+    let mut added = Vec::new();
+    for batch in 0..adds.div_ceil(500) {
+        let mut t = fs.begin().unwrap();
+        for k in 0..500.min(adds - batch * 500) {
+            let name = format!("bulk-{batch}-{k}-{}", "z".repeat((k * 7) % 50));
+            t.link(target, d, name.as_bytes()).unwrap();
+            added.push(name);
+        }
+        fs.commit(t).unwrap();
+    }
+    assert_eq!(fs.read_inode(target).unwrap().links_count as usize, adds + 1);
+    let inode = fs.read_inode(d).unwrap();
+    assert!(inode.has_flag(0x1000), "{image}{dir}: index lost");
+    let ext4fs::FileMap::Extents(e) = fs.file_map(&inode).unwrap() else { panic!() };
+    let _ = e;
+    let levels = {
+        let mut t = fs.begin().unwrap();
+        let (exts, _) = t.file_extents(d).unwrap();
+        let b = t.block(exts[0].p).unwrap().to_vec();
+        b[0x1E]
+    };
+    eprintln!("{image}{dir}: +{adds} entries, {} bytes, htree levels {levels}", inode.size);
+    assert!(levels >= expect_levels_at_least, "levels {levels}");
+    assert_clean(&fs, &format!("{image}{dir} bulk insert"));
+    let all = names(&fs, dir);
+    for a in &added {
+        assert!(all.binary_search(a).is_ok(), "{a} missing from listing");
+    }
+    let img = closed(&dev, fs);
+    let view = ext4_view::Ext4::load(Box::new(img)).unwrap();
+    for a in added.iter().step_by(97) {
+        let p = format!("{dir}/{a}");
+        assert!(view.read(p.as_str()).is_ok(), "ext4-view htree lookup failed for {p}");
+    }
+}
+
+#[test]
+fn htree_root_grows_a_level() {
+    htree_bulk("test_disk1", "/medium_dir", 8000, 1);
+}
+
+#[test]
+fn htree_interior_nodes_split() {
+    htree_bulk("test_disk1", "/big_dir", 15000, 1);
+}
+
+#[test]
+fn htree_insert_on_ext3_tea_hash() {
+    // TEA hash, no metadata_csum, block-mapped directory. ext4-view can read
+    // the clean image (no journal replay needed after close).
+    htree_bulk("test_disk_ext3", "/medium_dir", 3000, 0);
 }
 
 #[test]
@@ -482,4 +542,42 @@ fn set_attr_changes_mode_owner_and_times() {
     let view = ext4_view::Ext4::load(Box::new(img)).unwrap();
     let md = view.metadata("/small_file").unwrap();
     assert_eq!((md.mode(), md.uid(), md.gid()), (0o600, 70_000, 42));
+}
+
+#[test]
+fn htree_splits_are_crash_safe() {
+    let img = load_image("test_disk1");
+    let run = |crash_at: usize| {
+        let dev = Arc::new(CrashDevice::new(img.clone(), crash_at));
+        if let Ok(fs) = Ext4::open_rw(dev.clone()) {
+            let d = fs.resolve_path(b"/medium_dir").unwrap();
+            let f = fs.resolve_path(b"/small_file").unwrap();
+            if let Ok(mut t) = fs.begin() {
+                let ok = (0..400).all(|k| t.link(f, d, format!("crash-link-{k}-{}", "q".repeat(k % 30)).as_bytes()).is_ok());
+                if ok {
+                    let _ = fs.commit(t);
+                }
+            }
+            let _ = fs.close();
+        }
+        dev
+    };
+    let w = run(usize::MAX).write_count();
+    let mut states = Vec::new();
+    for n in 0..=w {
+        for keep_all in [true, false] {
+            let mut flip = false;
+            let out = run(n).power_loss(|_| {
+                flip = !flip;
+                keep_all || flip
+            });
+            let fs = Ext4::open(Arc::new(out)).unwrap();
+            let count = names(&fs, "/medium_dir").len();
+            assert!(count == 1000 || count == 1400, "crash {n}: {count} entries");
+            assert_clean(&fs, &format!("crash {n} keep_all={keep_all}"));
+            states.push((count == 1400) as u8);
+        }
+    }
+    eprintln!("{w} writes; states {states:?}");
+    assert!(states.contains(&0) && states.contains(&1));
 }

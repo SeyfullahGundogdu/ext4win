@@ -86,9 +86,16 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   `unlink`, `rmdir`, `rename` (replace, cross-directory, `..` fix-up,
   subtree guard), `lookup`, `list_dir` on `Transaction`. Directory blocks
   are journaled metadata with checksum tails; insertion reuses/splits/grows
-  like namei.c; htree directories are de-indexed into valid linear
-  directories before insertions (index blocks rewritten as empty leaves,
-  EXT4_INDEX_FL cleared), removals keep the index. Kernel link-count rules
+  like namei.c. htree directories keep their index: names are hashed with
+  the kernel's legacy/half-MD4/TEA (signed and unsigned) hashes and
+  `s_hash_seed`, inserted into the leaf the index selects, and full
+  leaves are split by hash at the size midpoint with the collision
+  ("continued") bit like `do_split`; a full root grows the tree by a level
+  and full interior nodes split (up to the depth limit, 2 index levels, or
+  3 with large_dir; beyond that the directory is de-indexed into a valid
+  linear one). Removals keep the index. fsck-lite verifies every entry's
+  hash placement, validated against e2fsprogs' htree test images (clean
+  ones clean, broken ones flagged like e2fsck). Kernel link-count rules
   (dir_nlink overflow to 1), random i_generation, crtime, flag
   inheritance, xattr-block refcounts on delete. Refused: encrypted,
   casefold and inline-data directories. Verified with

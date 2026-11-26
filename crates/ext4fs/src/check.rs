@@ -167,6 +167,11 @@ impl Ext4 {
                         problem(&mut r, format!("inode {ino}: i_blocks is {}, owned blocks give {want}", inode.blocks_512));
                     }
                 }
+                if inode.is_dir() && inode.has_flag(crate::inode::FL_INDEX) && !inode.has_flag(crate::inode::FL_ENCRYPT) {
+                    for p in self.check_htree(&inode)? {
+                        problem(&mut r, p);
+                    }
+                }
                 if inode.is_dir() {
                     r.directories += 1;
                     dirs_per_group[g as usize] += 1;
