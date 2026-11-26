@@ -68,13 +68,12 @@ the normal (non-elevated) Explorer too.
 
 ## Writing (experimental)
 
-`mount --rw` enables writes on ext4 filesystems with extents and a journal.
+`mount --rw` enables writes on journaled ext3/ext4 filesystems.
 Every metadata change is journaled (JBD2, crash-safe), file data is written
 in `data=ordered` fashion, and all metadata_csum checksums are maintained.
 See [docs/WRITE_SUPPORT.md](docs/WRITE_SUPPORT.md) for the design, what is
 supported and how it is tested. Only use it on data you have backed up.
-Not writable yet: block-mapped (ext2/ext3-style) files and directories,
-inline-data files, encrypted and casefolded directories; filesystems with
+Not writable yet: inline-data files, encrypted and casefolded directories; filesystems with
 bigalloc, quota, verity or pending orphans are refused for read-write.
 
 ## Not yet

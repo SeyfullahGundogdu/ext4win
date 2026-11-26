@@ -131,10 +131,11 @@ impl<'a> Transaction<'a> {
         if !inode.has_flag(FL_EXTENTS) {
             let mapped = (0..15).any(|i| le32(&inode.i_block, i * 4) != 0);
             if mapped || inode.size > 0 || !self.fs.sb.has_incompat(INCOMPAT_EXTENTS) {
-                return Err(Error::Unsupported(
-                    "writing block-mapped (ext2/ext3-style) files is not supported yet".into(),
-                ));
+                // Block-mapped file: written through the indirect map.
+                return Ok(inode);
             }
+            // An empty file on an extent-capable filesystem: use extents,
+            // as ext4 does for new files.
             self.update_inode(ino, |raw| {
                 let flags = le32(raw, 0x20) | FL_EXTENTS;
                 raw[0x20..0x24].copy_from_slice(&flags.to_le_bytes());
@@ -154,6 +155,19 @@ impl<'a> Transaction<'a> {
         let mut nodes = Vec::new();
         if inode.has_flag(FL_EXTENTS) {
             self.walk_nodes(&inode.i_block, None, &mut exts, &mut nodes)?;
+        } else if !self.fs.is_fast_symlink(&inode) && !inode.has_flag(FL_INLINE_DATA) {
+            let per = self.fs.block_size / 4;
+            for i in 0..15usize {
+                let p = u64::from(le32(&inode.i_block, i * 4));
+                let (level, start) = match i {
+                    0..=11 => (0, i as u64),
+                    12 => (1, 12),
+                    13 => (2, 12 + per),
+                    _ => (3, 12 + per + per * per),
+                };
+                self.walk_indirect_txn(p, level, start, &mut exts, &mut nodes)?;
+            }
+            exts = normalize(exts);
         }
         exts.sort_by_key(|e: &Ext| e.l);
         for w in exts.windows(2) {
@@ -162,6 +176,152 @@ impl<'a> Transaction<'a> {
             }
         }
         Ok((exts, nodes))
+    }
+
+    fn walk_indirect_txn(&mut self, p: u64, level: u32, start: u64, exts: &mut Vec<Ext>, nodes: &mut Vec<u64>) -> Result<()> {
+        if p == 0 {
+            return Ok(());
+        }
+        if p >= self.fs.sb.blocks_count {
+            return corrupt(format!("block pointer {p} beyond end of filesystem"));
+        }
+        if level == 0 {
+            match exts.last_mut() {
+                Some(e) if e.l + e.len == start && e.p + e.len == p && e.len < MAX_INIT_LEN => e.len += 1,
+                _ => exts.push(Ext { l: start, p, len: 1, uninit: false }),
+            }
+            return Ok(());
+        }
+        if nodes.contains(&p) {
+            return corrupt(format!("indirect block {p} referenced twice"));
+        }
+        nodes.push(p);
+        let per = self.fs.block_size / 4;
+        let span = per.pow(level - 1);
+        let b = self.block(p)?.to_vec();
+        for i in 0..per {
+            let c = u64::from(le32(&b, (i * 4) as usize));
+            self.walk_indirect_txn(c, level - 1, start + i * span, exts, nodes)?;
+        }
+        Ok(())
+    }
+
+    /// Rebuild a block-mapped (ext2/ext3-style) file's indirect tree.
+    fn store_indirect(&mut self, ino: u32, exts: Vec<Ext>, mut old_nodes: Vec<u64>, size: u64) -> Result<()> {
+        let fs = self.fs;
+        let bs = fs.block_size;
+        let per = bs / 4;
+        let (s1, s2) = (12 + per, 12 + per + per * per);
+        let max = s2 + per * per * per;
+        if exts.iter().any(|e| e.uninit) {
+            return Err(Error::Unsupported("block-mapped files cannot hold unwritten extents".into()));
+        }
+        if exts.iter().any(|e| e.end() > max) || size.div_ceil(bs) > max {
+            return Err(Error::Unsupported("file too large for a block-mapped (ext3-style) file".into()));
+        }
+        // Which indirect blocks exist: keys are (level, index-within-level).
+        use std::collections::BTreeMap;
+        let mut need: BTreeMap<(u8, u64), Vec<u32>> = BTreeMap::new();
+        let mut direct = [0u32; 12];
+        let entry = |need: &mut BTreeMap<(u8, u64), Vec<u32>>, k: (u8, u64)| {
+            need.entry(k).or_insert_with(|| vec![0u32; per as usize]);
+        };
+        let mut leaves: Vec<(u64, u64)> = Vec::new(); // (lblk, pblk)
+        for e in &exts {
+            for i in 0..e.len {
+                leaves.push((e.l + i, e.p + i));
+            }
+        }
+        for &(l, _) in &leaves {
+            if l < 12 {
+                continue;
+            } else if l < s1 {
+                entry(&mut need, (1, 0));
+            } else if l < s2 {
+                let x = l - s1;
+                entry(&mut need, (2, 0));
+                entry(&mut need, (21, x / per));
+            } else {
+                let x = l - s2;
+                entry(&mut need, (3, 0));
+                entry(&mut need, (31, x / (per * per)));
+                entry(&mut need, (32, x / per));
+            }
+        }
+        // Blocks for the indirect nodes: reuse, then allocate, then free extras.
+        let n = need.len();
+        old_nodes.sort_unstable();
+        let mut pool: Vec<u64> = Vec::with_capacity(n);
+        while pool.len() < n && !old_nodes.is_empty() {
+            pool.push(old_nodes.remove(0));
+        }
+        if pool.len() < n {
+            let goal = leaves.first().map(|x| x.1).unwrap_or_else(|| self.inode_goal(ino));
+            for (s, l) in self.alloc_blocks(goal, (n - pool.len()) as u64)? {
+                pool.extend(s..s + l);
+            }
+        }
+        for b in old_nodes {
+            self.free_blocks(b, 1)?;
+        }
+        let blk_of: BTreeMap<(u8, u64), u64> = need.keys().copied().zip(pool.iter().copied()).collect();
+        // Fill pointers.
+        for &(l, p) in &leaves {
+            let p32 = u32::try_from(p).map_err(|_| Error::Unsupported("block number needs extents (64bit)".into()))?;
+            if l < 12 {
+                direct[l as usize] = p32;
+            } else if l < s1 {
+                need.get_mut(&(1, 0)).unwrap()[(l - 12) as usize] = p32;
+            } else if l < s2 {
+                let x = l - s1;
+                need.get_mut(&(21, x / per)).unwrap()[(x % per) as usize] = p32;
+            } else {
+                let x = l - s2;
+                need.get_mut(&(32, x / per)).unwrap()[(x % per) as usize] = p32;
+            }
+        }
+        let keys: Vec<(u8, u64)> = need.keys().copied().collect();
+        for k in keys {
+            let child = blk_of[&k] as u32;
+            match k.0 {
+                21 => need.get_mut(&(2, 0)).unwrap()[k.1 as usize] = child,
+                31 => need.get_mut(&(3, 0)).unwrap()[k.1 as usize] = child,
+                32 => {
+                    let parent = (31u8, k.1 / per);
+                    need.get_mut(&parent).unwrap()[(k.1 % per) as usize] = child;
+                }
+                _ => {}
+            }
+        }
+        for (k, ptrs) in &need {
+            let blk = blk_of[k];
+            let b = self.block_mut(blk)?;
+            for (i, p) in ptrs.iter().enumerate() {
+                b[i * 4..i * 4 + 4].copy_from_slice(&p.to_le_bytes());
+            }
+        }
+        let mut iblock = [0u8; 60];
+        for (i, p) in direct.iter().enumerate() {
+            iblock[i * 4..i * 4 + 4].copy_from_slice(&p.to_le_bytes());
+        }
+        for (slot, key) in [(12usize, (1u8, 0u64)), (13, (2, 0)), (14, (3, 0))] {
+            if let Some(&b) = blk_of.get(&key) {
+                iblock[slot * 4..slot * 4 + 4].copy_from_slice(&(b as u32).to_le_bytes());
+            }
+        }
+        let inode = self.inode(ino)?;
+        let acl = u64::from(inode.file_acl != 0);
+        let blocks_512 = (leaves.len() as u64 + n as u64 + acl) * (bs / 512);
+        let (secs, nsec) = now();
+        self.update_inode(ino, |raw| {
+            raw[0x28..0x64].copy_from_slice(&iblock);
+            raw[0x04..0x08].copy_from_slice(&(size as u32).to_le_bytes());
+            raw[0x6C..0x70].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
+            raw[0x1C..0x20].copy_from_slice(&(blocks_512 as u32).to_le_bytes());
+            raw[0x74..0x76].copy_from_slice(&((blocks_512 >> 32) as u16).to_le_bytes());
+            put_time(raw, 0x10, 0x88, secs, nsec);
+            put_time(raw, 0x0C, 0x84, secs, nsec);
+        })
     }
 
     fn walk_nodes(&mut self, node: &[u8], expect: Option<u16>, exts: &mut Vec<Ext>, nodes: &mut Vec<u64>) -> Result<()> {
@@ -202,6 +362,9 @@ impl<'a> Transaction<'a> {
     /// i_blocks, times). `old_nodes` are reused or freed.
     pub(crate) fn store_extents(&mut self, ino: u32, exts: Vec<Ext>, mut old_nodes: Vec<u64>, size: u64) -> Result<()> {
         let exts = normalize(exts);
+        if !self.inode(ino)?.has_flag(FL_EXTENTS) {
+            return self.store_indirect(ino, exts, old_nodes, size);
+        }
         let fs = self.fs;
         let bs = fs.block_size as usize;
         let per = (bs - 12) / 12;
@@ -459,6 +622,9 @@ impl<'a> Transaction<'a> {
             return Ok(());
         }
         let inode = self.writable_file(ino)?;
+        if !inode.has_flag(FL_EXTENTS) {
+            return Err(Error::Unsupported("fallocate needs an extent-mapped file (EOPNOTSUPP)".into()));
+        }
         let bs = self.fs.block_size;
         let end = offset.checked_add(len).ok_or(Error::NoSpace)?;
         if end.div_ceil(bs) > 1 << 32 {

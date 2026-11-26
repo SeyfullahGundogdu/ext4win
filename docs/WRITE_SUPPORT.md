@@ -73,8 +73,12 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   model over hundreds of random write/truncate/fallocate rounds, depth-2
   trees (19 checksummed extent blocks) accepted by ext4-view, collapse
   back to the inode without leaks, and crash sweeps (append is
-  all-or-nothing). Not yet: writing block-mapped (ext2/3-style) files and
-  inline-data files (refused with Unsupported).
+  all-or-nothing). Block-mapped (ext2/ext3-style) files and directories
+  are written through a rebuilt indirect tree (direct, single, double,
+  triple indirect; nodes reused/allocated/freed, journaled as metadata);
+  on filesystems without the extents feature new files are block-mapped
+  too. fallocate on block-mapped files is refused (EOPNOTSUPP, as in the
+  kernel). Not yet: inline-data files (refused with Unsupported).
   Note: ext4-view 0.9.3 ignores the unwritten flag of extents, so it is
   not used as an oracle for files with preallocated ranges.
 * **Phase 5 (namespace): done** for extent-mapped directories.
@@ -87,7 +91,7 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   EXT4_INDEX_FL cleared), removals keep the index. Kernel link-count rules
   (dir_nlink overflow to 1), random i_generation, crtime, flag
   inheritance, xattr-block refcounts on delete. Refused: encrypted,
-  casefold, inline-data and block-mapped directories. Verified with
+  casefold and inline-data directories. Verified with
   fsck-lite, whole-tree comparison against ext4-view, a namespace model
   over 250 random rounds, a 10,000-entry htree directory, and a crash sweep
   of a multi-operation transaction (all-or-nothing at 64 crash points).

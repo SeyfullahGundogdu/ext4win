@@ -3,7 +3,7 @@
 use std::io::Read;
 use std::sync::Arc;
 
-use ext4fs::{CrashDevice, Error, Ext4, MemDevice, OpenOptions};
+use ext4fs::{CrashDevice, Error, Ext4, MemDevice};
 
 fn load_image(name: &str) -> Vec<u8> {
     let path = format!("{}/tests/data/{name}.bin.zst", env!("CARGO_MANIFEST_DIR"));
@@ -351,11 +351,56 @@ fn append_is_crash_safe() {
     assert!(seen.contains(&0) && seen.contains(&1));
 }
 
+/// ext3-style block-mapped files: writes go through the indirect map
+/// (direct, single, double indirect), and the result must be clean.
 #[test]
-fn block_mapped_files_are_refused_for_now() {
-    let (_dev, fs) = open_rw("test_disk_ext3");
+fn block_mapped_files_on_ext3() {
+    let (dev, fs) = open_rw("test_disk_ext3");
     let f = ino(&fs, "/medium_dir/5");
+    assert!(!fs.read_inode(f).unwrap().has_flag(0x80000), "expected a block-mapped file");
+    let bs = fs.block_size() as usize;
+    // Grow across direct (12) and single-indirect (256 at 1 KiB) into
+    // double-indirect territory, with a hole in the middle.
+    let a = pattern(20 * bs, 11);
+    let b = pattern(5000, 12);
+    let far = (12 + 256 + 300) * bs;
     let mut t = fs.begin().unwrap();
-    assert!(matches!(t.write_file(f, 0, b"x"), Err(Error::Unsupported(_))));
-    let _ = OpenOptions::default();
+    t.write_file(f, 0, &a).unwrap();
+    t.write_file(f, far as u64, &b).unwrap();
+    fs.commit(t).unwrap();
+    let mut model = a.clone();
+    model.resize(far, 0);
+    model.extend_from_slice(&b);
+    assert!(content(&fs, f) == model);
+    assert!(!fs.read_inode(f).unwrap().has_flag(0x80000), "must stay block-mapped");
+    assert_clean(&fs, "ext3 grow");
+    // Shrink back below the indirect blocks: they must all be freed.
+    let mut t = fs.begin().unwrap();
+    t.truncate(f, 7 * bs as u64 + 3).unwrap();
+    fs.commit(t).unwrap();
+    model.truncate(7 * bs + 3);
+    assert!(content(&fs, f) == model);
+    let i = fs.read_inode(f).unwrap();
+    let acl = u64::from(i.file_acl != 0); // an xattr block counts too
+    eprintln!("after truncate: i_blocks {}, xattr block {}", i.blocks_512, i.file_acl);
+    assert_eq!(i.blocks_512, (8 + acl) * (bs as u64 / 512));
+    assert_clean(&fs, "ext3 shrink");
+    // fallocate is not possible without extents (EOPNOTSUPP in the kernel).
+    let mut t = fs.begin().unwrap();
+    assert!(matches!(t.fallocate(f, 0, 10, false), Err(Error::Unsupported(_))));
+    drop(t);
+    // New files and directories on ext3 are block-mapped too.
+    let ni = ext4fs::NewInode { mode: 0o644, uid: 0, gid: 0 };
+    let mut t = fs.begin().unwrap();
+    let d = t.mkdir(ext4fs::ROOT_INO, b"ext3dir", ext4fs::NewInode { mode: 0o755, ..ni }).unwrap();
+    let g = t.create(d, b"newfile", ni).unwrap();
+    t.write_file(g, 0, &pattern(100_000, 13)).unwrap();
+    t.unlink(ino(&fs, "/medium_dir"), b"7").unwrap();
+    fs.commit(t).unwrap();
+    assert!(!fs.read_inode(g).unwrap().has_flag(0x80000));
+    assert_eq!(content(&fs, g), pattern(100_000, 13));
+    assert_clean(&fs, "ext3 create");
+    let img = closed_image(&dev, fs);
+    assert!(oracle(img.clone(), "/medium_dir/5") == model);
+    assert_eq!(oracle(img, "/ext3dir/newfile"), pattern(100_000, 13));
 }

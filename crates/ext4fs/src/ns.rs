@@ -147,9 +147,6 @@ impl<'a> Transaction<'a> {
         if d.has_flag(FL_INLINE_DATA) {
             return Err(Error::Unsupported("modifying inline-data directories is not supported yet".into()));
         }
-        if !d.has_flag(FL_EXTENTS) {
-            return Err(Error::Unsupported("modifying block-mapped (ext2/ext3-style) directories is not supported yet".into()));
-        }
         if d.links_count == 0 {
             return Err(Error::NotFound);
         }
@@ -486,9 +483,6 @@ impl<'a> Transaction<'a> {
 
     fn new_inode(&mut self, dir: u32, ni: NewInode, links: u16) -> Result<u32> {
         let parent = self.writable_dir(dir)?;
-        if !self.fs.sb.has_incompat(INCOMPAT_EXTENTS) {
-            return Err(Error::Unsupported("creating files needs the extents feature (ext4)".into()));
-        }
         let is_dir = ni.mode & 0xF000 == 0x4000;
         let ino = self.alloc_inode(dir, is_dir)?;
         self.init_inode(ino, &parent, ni.mode, ni.uid, ni.gid, links)?;
@@ -601,19 +595,14 @@ impl<'a> Transaction<'a> {
     /// Free an inode whose last link is gone: blocks, tree, xattr block.
     fn release_inode(&mut self, ino: u32) -> Result<()> {
         let inode = self.inode(ino)?;
-        if inode.has_flag(FL_EXTENTS) {
-            let (exts, nodes) = self.file_extents(ino)?;
-            for e in exts {
-                self.free_blocks(e.p, e.len)?;
-            }
-            for n in nodes {
-                self.free_blocks(n, 1)?;
-            }
-        } else if !(inode.is_symlink() || inode.has_flag(FL_INLINE_DATA)) || inode.blocks_512 > 0 {
-            let (data, meta) = self.fs.inode_blocks(&inode)?;
-            for b in data.into_iter().chain(meta) {
-                self.free_blocks(b, 1)?;
-            }
+        // Extent or indirect map, as this transaction sees it (fast
+        // symlinks and inline data own no blocks).
+        let (exts, nodes) = self.file_extents(ino)?;
+        for e in exts {
+            self.free_blocks(e.p, e.len)?;
+        }
+        for n in nodes {
+            self.free_blocks(n, 1)?;
         }
         if inode.file_acl != 0 {
             self.release_xattr_block(inode.file_acl)?;
