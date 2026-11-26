@@ -206,6 +206,29 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
+    /// Files of 2 GiB or more need RO_COMPAT_LARGE_FILE; the kernel sets it
+    /// on first use (ext4_update_inode_size -> ext4_set_feature_large_file).
+    fn ensure_large_file(&mut self, size: u64) -> Result<()> {
+        const RO_COMPAT_LARGE_FILE: u32 = 0x2;
+        if size <= 0x7FFF_FFFF {
+            return Ok(());
+        }
+        let fs = self.fs;
+        let bs = fs.block_size;
+        let off = (SUPERBLOCK_OFFSET % bs) as usize;
+        let csum = fs.sb.has_ro_compat(RO_COMPAT_METADATA_CSUM);
+        let b = self.block_mut(SUPERBLOCK_OFFSET / bs)?;
+        let raw = &mut b[off..off + 1024];
+        let ro = le32(raw, 0x64);
+        if ro & RO_COMPAT_LARGE_FILE == 0 {
+            raw[0x64..0x68].copy_from_slice(&(ro | RO_COMPAT_LARGE_FILE).to_le_bytes());
+            if csum {
+                verify::stamp_superblock(raw);
+            }
+        }
+        Ok(())
+    }
+
     /// Rebuild a block-mapped (ext2/ext3-style) file's indirect tree.
     fn store_indirect(&mut self, ino: u32, exts: Vec<Ext>, mut old_nodes: Vec<u64>, size: u64) -> Result<()> {
         let fs = self.fs;
@@ -309,6 +332,7 @@ impl<'a> Transaction<'a> {
                 iblock[slot * 4..slot * 4 + 4].copy_from_slice(&(b as u32).to_le_bytes());
             }
         }
+        self.ensure_large_file(size)?;
         let inode = self.inode(ino)?;
         let acl = u64::from(inode.file_acl != 0);
         let blocks_512 = (leaves.len() as u64 + n as u64 + acl) * (bs / 512);
@@ -442,6 +466,7 @@ impl<'a> Transaction<'a> {
             root[12 + i * 12..24 + i * 12].copy_from_slice(e);
         }
 
+        self.ensure_large_file(size)?;
         let data_blocks: u64 = exts.iter().map(|e| e.len).sum();
         let acl = u64::from(inode.file_acl != 0);
         let blocks_512 = (data_blocks + needed as u64 + acl) * (fs.block_size / 512);

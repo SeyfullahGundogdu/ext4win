@@ -546,3 +546,59 @@ fn group_commit_crash_gives_a_prefix_of_groups() {
     eprintln!("{w} writes; outcomes {seen:?}");
     assert_eq!(seen.into_iter().collect::<Vec<_>>(), vec![0, 6, 12]);
 }
+
+// ------------------------------------------------- real-disk device stack
+
+/// The device stack used for physical disks: a partition window
+/// (SliceDevice) over a sector-aligned device (AlignedDevice, 4 KiB
+/// sectors). With 1 KiB filesystem blocks almost every write is unaligned
+/// and goes through read-modify-write. Everything must stay byte-exact.
+#[test]
+fn writes_through_partition_and_4k_sector_stack() {
+    use ext4fs::{AlignedDevice, BlockDeviceMut, SliceDevice};
+    let fsimg = load_image("test_disk1");
+    // A "disk": 1 MiB before the partition, the filesystem, 1 MiB after.
+    let pre = 1 << 20;
+    let mut disk = vec![0xEEu8; pre];
+    disk.extend_from_slice(&fsimg);
+    disk.extend(vec![0xDDu8; 1 << 20]);
+    let raw = Arc::new(MemDevice::new(disk));
+    let aligned: Arc<dyn BlockDeviceMut> = Arc::new(AlignedDevice::new(raw.clone(), 4096));
+    let part: Arc<dyn BlockDeviceMut> = Arc::new(SliceDevice::new(aligned, pre as u64, fsimg.len() as u64));
+    let fs = Ext4::open_rw(part).unwrap();
+    let mut t = fs.begin().unwrap();
+    let d = t.mkdir(ext4fs::ROOT_INO, b"viadisk", ext4fs::NewInode { mode: 0o755, uid: 0, gid: 0 }).unwrap();
+    let mut data = Vec::new();
+    for k in 0..50u32 {
+        let f = t.create(d, format!("f{k}").as_bytes(), ni()).unwrap();
+        let content: Vec<u8> = (0..(k as usize * 777 + 13)).map(|i| (i as u32 ^ k) as u8).collect();
+        t.write_file(f, 0, &content).unwrap();
+        data.push(content);
+    }
+    fs.commit(t).unwrap();
+    let mut t = fs.begin().unwrap();
+    for k in (0..50u32).step_by(3) {
+        t.unlink(d, format!("f{k}").as_bytes()).unwrap();
+    }
+    fs.commit(t).unwrap();
+    fs.close().unwrap();
+    drop(fs);
+    let disk = raw.snapshot();
+    // Nothing outside the partition was touched.
+    assert!(disk[..pre].iter().all(|&b| b == 0xEE), "wrote before the partition");
+    assert!(disk[pre + fsimg.len()..].iter().all(|&b| b == 0xDD), "wrote after the partition");
+    let out = disk[pre..pre + fsimg.len()].to_vec();
+    let fs = Ext4::open(Arc::new(out.clone())).unwrap();
+    assert!(fs.check().unwrap().is_clean());
+    for k in 0..50u32 {
+        let p = format!("/viadisk/f{k}");
+        if k % 3 == 0 {
+            assert!(fs.resolve_path(p.as_bytes()).is_err());
+        } else {
+            let i = fs.resolve_path(p.as_bytes()).unwrap();
+            assert_eq!(fs.read_all(&fs.read_inode(i).unwrap()).unwrap(), data[k as usize], "{p}");
+        }
+    }
+    let view = ext4_view::Ext4::load(Box::new(out)).unwrap();
+    assert_eq!(view.read("/viadisk/f49").unwrap(), data[49]);
+}

@@ -404,3 +404,47 @@ fn block_mapped_files_on_ext3() {
     assert!(oracle(img.clone(), "/medium_dir/5") == model);
     assert_eq!(oracle(img, "/ext3dir/newfile"), pattern(100_000, 13));
 }
+
+#[test]
+fn sparse_file_beyond_4_gib() {
+    for name in ["test_disk1", "test_disk_ext3"] {
+        let (dev, fs) = open_rw(name);
+        let ro_before = fs.superblock().feature_ro_compat;
+        let f = ino(&fs, if name == "test_disk1" { "/empty_file" } else { "/medium_dir/9" });
+        let off: u64 = 5 << 30; // 5 GiB
+        let mut t = fs.begin().unwrap();
+        t.write_file(f, off, b"far away").unwrap();
+        fs.commit(t).unwrap();
+        let i = fs.read_inode(f).unwrap();
+        assert_eq!(i.size, off + 8, "{name}");
+        let map = fs.file_map(&i).unwrap();
+        let mut buf = vec![0xFFu8; 4096];
+        let n = fs.read_at(&i, &map, off - 4000, &mut buf).unwrap();
+        assert_eq!(n, 4008);
+        assert!(buf[..4000].iter().all(|&b| b == 0), "{name}: hole not zero");
+        assert_eq!(&buf[4000..4008], b"far away");
+        assert_clean(&fs, &format!("{name} sparse 5 GiB"));
+        let img = closed_image(&dev, fs);
+        let fs = Ext4::open(Arc::new(img)).unwrap();
+        eprintln!("{name}: ro_compat {ro_before:#x} -> {:#x}, i_blocks {}", fs.superblock().feature_ro_compat, i.blocks_512);
+        assert!(fs.superblock().has_ro_compat(0x2), "{name}: large_file not set");
+    }
+}
+
+#[test]
+fn large_file_feature_is_set_on_first_big_file() {
+    let mut img = load_image("test_disk_ext3");
+    let ro = u32::from_le_bytes(img[1024 + 0x64..1024 + 0x68].try_into().unwrap()) & !0x2;
+    img[1024 + 0x64..1024 + 0x68].copy_from_slice(&ro.to_le_bytes());
+    let dev = Arc::new(MemDevice::new(img));
+    let fs = Ext4::open_rw(dev.clone()).unwrap();
+    assert!(!fs.superblock().has_ro_compat(0x2));
+    let f = ino(&fs, "/medium_dir/9");
+    let mut t = fs.begin().unwrap();
+    t.write_file(f, 3 << 30, b"x").unwrap();
+    fs.commit(t).unwrap();
+    let img = closed_image(&dev, fs);
+    let fs = Ext4::open(Arc::new(img)).unwrap();
+    assert!(fs.superblock().has_ro_compat(0x2), "large_file must be set by a 3 GiB file");
+    assert_clean(&fs, "after large_file");
+}

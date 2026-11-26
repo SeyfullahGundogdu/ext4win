@@ -34,6 +34,7 @@ OPTIONS:
                    batched and made durable within ~1 s (like Linux's
                    journal commit interval); FlushFileBuffers forces it
   --sync           with --rw: make every operation durable before it returns
+  --allow-disk-rw  required to use --rw on a physical disk (experimental!)
   --no-journal     do not replay a dirty journal (see the on-disk state as is)
   --follow-symlinks  show symlinks as the files/folders they point to instead of
                      as Windows symbolic links (the default)
@@ -52,12 +53,13 @@ struct Args {
     rw: bool,
     stop_file: Option<String>,
     sync_writes: bool,
+    allow_disk_rw: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
     let cmd = it.next().ok_or_else(|| USAGE.to_string())?;
-    let mut a = Args { cmd, pos: Vec::new(), partition: None, no_journal: false, verbose: false, all: false, follow_symlinks: false, rw: false, stop_file: None, sync_writes: false };
+    let mut a = Args { cmd, pos: Vec::new(), partition: None, no_journal: false, verbose: false, all: false, follow_symlinks: false, rw: false, stop_file: None, sync_writes: false, allow_disk_rw: false };
     while let Some(s) = it.next() {
         match s.as_str() {
             "--partition" | "-p" => {
@@ -70,6 +72,7 @@ fn parse_args() -> Result<Args, String> {
             "--follow-symlinks" => a.follow_symlinks = true,
             "--rw" => a.rw = true,
             "--sync" => a.sync_writes = true,
+            "--allow-disk-rw" => a.allow_disk_rw = true,
             "--stop-file" => a.stop_file = Some(it.next().ok_or("--stop-file needs a path")?),
             "-h" | "--help" => return Err(USAGE.to_string()),
             _ if s.starts_with("--") => return Err(format!("unknown option {s}\n\n{USAGE}")),
@@ -81,6 +84,15 @@ fn parse_args() -> Result<Args, String> {
 
 fn open_fs(a: &Args, spec: &str) -> Result<(Ext4, String), String> {
     if a.rw && a.cmd == "mount" {
+        let lower = spec.to_ascii_lowercase();
+        let physical = lower.starts_with("disk") || lower.starts_with(r"\.\physicaldrive");
+        if physical && !a.allow_disk_rw {
+            return Err(format!(
+                "refusing to mount physical disk {spec} read-write without --allow-disk-rw.\n\
+                 Write support is experimental and has only been tested on image files.\n\
+                 Back up the partition first, then add --allow-disk-rw if you accept the risk."
+            ));
+        }
         let t = disk::open_source_rw(spec, a.partition)?;
         let w = t.wdev.ok_or("device could not be opened for writing")?;
         let fs = Ext4::open_rw(w).map_err(|e| format!("{}: {e}", t.description))?;
