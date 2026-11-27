@@ -93,6 +93,9 @@ fn rw_workload(img: Vec<u8>, view_ok_before: bool) -> Result<String, String> {
     let dev = Arc::new(MemDevice::new(img));
     let opts = ext4fs::RwOptions { allow_no_journal: true };
     let fs = Ext4::open_rw_with(dev.clone(), &opts).map_err(|e| format!("open_rw refused: {e}"))?;
+    if std::env::var_os("GROUP_COMMIT").is_some() {
+        fs.set_group_commit(Some(std::time::Duration::from_secs(3600))).map_err(|e| e.to_string())?;
+    }
     let ni = NewInode { mode: 0o644, uid: 0, gid: 0 };
     let nd = NewInode { mode: 0o755, uid: 0, gid: 0 };
     let r = (|| -> ext4fs::Result<()> {
