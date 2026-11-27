@@ -71,6 +71,13 @@ the normal (non-elevated) Explorer too.
 `mount --rw` enables writes on journaled ext3/ext4 filesystems.
 Every metadata change is journaled (JBD2, crash-safe), file data is written
 in `data=ordered` fashion, and all metadata_csum checksums are maintained.
+Commits are batched for up to 1 second (like Linux's journal commit
+interval; FlushFileBuffers and unmount write immediately): after a crash
+the filesystem is consistent but the last second of changes may be
+missing. `--sync` makes every operation durable at once (much slower).
+ext2 and journal-less filesystems are writable only with
+`--allow-no-journal` (in-place writes, like Linux without a journal: a
+crash can need e2fsck). Physical disks additionally need `--allow-disk-rw`.
 See [docs/WRITE_SUPPORT.md](docs/WRITE_SUPPORT.md) for the design, what is
 supported and how it is tested. Only use it on data you have backed up.
 Not writable: encrypted and casefolded directories; filesystems with
