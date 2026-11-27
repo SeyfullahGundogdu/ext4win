@@ -213,6 +213,11 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   copy (hash equal), then a 200-byte in-place write at offset 123,456,789
   and SetLength to 250 MiB; ext4-view reads exactly the expected bytes
   (crc32c compared against a Python model) and the image verifies clean.
+* 4 KiB blocks through Windows: 8 x 5,000 random ops on a 512 MiB crc16
+  (uninit_bg, no metadata_csum) image: 0 mismatches, clean; 6 x 4,000 on a
+  64 MiB metadata_csum image driven to full (7,418 ENOSPC refusals, 15,536
+  of 16,384 blocks used): clean, descriptor/bitmap counts agreed after
+  every operation (EXT4WIN_DEBUG_ACCT).
 * On ext2/ext3 (block-mapped files) the Windows allocation size is only a
   hint and ignored (fallocate is EOPNOTSUPP there); creating files with an
   allocation size used to fail on such filesystems.
