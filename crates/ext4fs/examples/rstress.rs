@@ -27,6 +27,15 @@ impl Rng {
     }
 }
 
+/// Allocation hint as the Windows layer does it: ignored where fallocate
+/// is unsupported (block-mapped files).
+fn hint(t: &mut ext4fs::Transaction<'_>, ino: u32, off: u64, len: u64) -> ext4fs::Result<()> {
+    match t.fallocate(ino, off, len, true) {
+        Err(ext4fs::Error::Unsupported(_)) => Ok(()),
+        r => r,
+    }
+}
+
 fn worker(fs: &Ext4, lk: &RwLock<()>, tid: u32, ops: usize, errs: &std::sync::Mutex<Vec<String>>) {
     let mut r = Rng(0x9e3779b97f4a7c15 ^ (tid as u64 + 1) * 7919);
     let dname = format!("t{tid}");
@@ -50,7 +59,7 @@ fn worker(fs: &Ext4, lk: &RwLock<()>, tid: u32, ops: usize, errs: &std::sync::Mu
                 let ino = t.create(d, name.as_bytes(), NF)?;
                 let n = [0u64, 1, 100, 4096, 5000, 70000, 300000][r.below(7) as usize];
                 if n > 0 {
-                    t.fallocate(ino, 0, n, true)?;
+                    hint(&mut t, ino, 0, n)?;
                 }
                 let data = vec![(i & 0xff) as u8; n as usize];
                 t.write_file(ino, 0, &data)?;
@@ -70,7 +79,7 @@ fn worker(fs: &Ext4, lk: &RwLock<()>, tid: u32, ops: usize, errs: &std::sync::Mu
                 let n = r.below(120_000);
                 let sz = t.inode(ino)?.size;
                 if r.below(2) == 0 && n > sz {
-                    t.fallocate(ino, sz, n - sz, true)?;
+                    hint(&mut t, ino, sz, n - sz)?;
                 } else {
                     t.truncate(ino, n)?;
                 }
