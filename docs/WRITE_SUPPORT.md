@@ -197,6 +197,13 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   fsck-lite clean. Filling a 40 MiB image to ENOSPC through Windows
   (copies refused with "not enough space", thousands of failed writes,
   creates and renames under 4 threads) leaves it fully consistent.
+* Windows stress on the e2fsprogs test images (`scripts/winfsp_corpus_stress.sh`):
+  each of the 74 images that are clean and writable was mounted `--rw`
+  (unjournaled ones with `--allow-no-journal`) and given 2 x 300 random
+  operations. All 74 verify clean afterwards (checksums + fsck-lite). The
+  6 that never filled up match the NTFS shadow exactly; on the others
+  (mostly 1-8 MiB) the only differences are operations refused with
+  ENOSPC.
 * On ext2/ext3 (block-mapped files) the Windows allocation size is only a
   hint and ignored (fallocate is EOPNOTSUPP there); creating files with an
   allocation size used to fail on such filesystems.
