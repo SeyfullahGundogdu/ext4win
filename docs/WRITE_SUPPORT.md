@@ -234,6 +234,9 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   free counters recomputed at mount, s_max_mnt_count 0 -> 20
   (ext4_setup_super), and s_kbytes_written (lifetime writes) advanced on
   every superblock write (ext4_commit_super).
+* Persistence: after 4 x 3,000 random Windows ops, unmount and a
+  read-only remount (fresh process, nothing cached) show a tree identical
+  to the NTFS shadow (2,237 entries, all file contents equal).
 * On ext2/ext3 (block-mapped files) the Windows allocation size is only a
   hint and ignored (fallocate is EOPNOTSUPP there); creating files with an
   allocation size used to fail on such filesystems.
