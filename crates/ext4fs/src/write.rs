@@ -265,6 +265,11 @@ impl Ext4 {
             raw[0x10..0x14].copy_from_slice(&(free_inodes as u32).to_le_bytes());
             let state = le16(raw, 0x3A) & !STATE_VALID;
             raw[0x3A..0x3C].copy_from_slice(&state.to_le_bytes());
+            // ext4_setup_super: a zero (signed) maximum mount count becomes
+            // EXT4_DFL_MAX_MNT_COUNT; mke2fs normally stores -1 (disabled).
+            if le16(raw, 0x36) as i16 == 0 {
+                raw[0x36..0x38].copy_from_slice(&20u16.to_le_bytes());
+            }
             let mnt = le16(raw, 0x34).wrapping_add(1);
             raw[0x34..0x36].copy_from_slice(&mnt.to_le_bytes());
             raw[0x2C..0x30].copy_from_slice(&now_secs().to_le_bytes());

@@ -229,6 +229,11 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   150 ops x 20 cuts x 2 cache modes each; several hit ENOSPC): all clean.
   Longer soak (30 seeds x 400 ops x 30 cuts x 2 modes) on the tiny-journal,
   1 KiB-block, crc16 and ext3 images: 7,200 crash images, all clean.
+* Superblock bookkeeping like the kernel: mount count, s_mtime/s_wtime,
+  VALID cleared while mounted, needs_recovery while journaled-mounted,
+  free counters recomputed at mount, s_max_mnt_count 0 -> 20
+  (ext4_setup_super), and s_kbytes_written (lifetime writes) advanced on
+  every superblock write (ext4_commit_super).
 * On ext2/ext3 (block-mapped files) the Windows allocation size is only a
   hint and ignored (fallocate is EOPNOTSUPP there); creating files with an
   allocation size used to fail on such filesystems.
