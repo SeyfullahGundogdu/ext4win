@@ -227,6 +227,8 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   (journal replay) and is clean under fsck-lite and the checksum verifier.
   The same on the 23 journaled, clean e2fsprogs test images (3 seeds x
   150 ops x 20 cuts x 2 cache modes each; several hit ENOSPC): all clean.
+  Longer soak (30 seeds x 400 ops x 30 cuts x 2 modes) on the tiny-journal,
+  1 KiB-block, crc16 and ext3 images: 7,200 crash images, all clean.
 * On ext2/ext3 (block-mapped files) the Windows allocation size is only a
   hint and ignored (fallocate is EOPNOTSUPP there); creating files with an
   allocation size used to fail on such filesystems.
