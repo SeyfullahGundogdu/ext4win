@@ -144,8 +144,12 @@ impl<'a> Transaction<'a> {
         if d.has_flag(FL_CASEFOLD) {
             return Err(Error::Unsupported("modifying case-insensitive (casefold) directories is not supported".into()));
         }
+        if d.links_count == 0 {
+            return Err(Error::NotFound);
+        }
         if d.has_flag(FL_INLINE_DATA) {
-            return Err(Error::Unsupported("modifying inline-data directories is not supported yet".into()));
+            self.convert_inline_dir(dir)?;
+            return self.inode(dir);
         }
         if d.links_count == 0 {
             return Err(Error::NotFound);
@@ -160,7 +164,13 @@ impl<'a> Transaction<'a> {
             return Err(Error::NotADirectory);
         }
         if d.has_flag(FL_INLINE_DATA) {
-            return Err(Error::Unsupported("inline-data directories are not supported for writing yet".into()));
+            // Directory operations inside a write transaction work on real
+            // blocks: convert first (as the kernel does when it needs to).
+            if d.has_flag(FL_ENCRYPT) {
+                return Err(Error::Encrypted);
+            }
+            self.convert_inline_dir(dir)?;
+            return self.dir_blocks(dir);
         }
         let size = d.size;
         let nblocks = size.div_ceil(self.fs.block_size);
@@ -461,6 +471,39 @@ impl<'a> Transaction<'a> {
         put_dx_entries(b, 0x20, root_limit, &[(0, l1 as u32)]);
         self.restamp_dir_block(dir, 0, root_phys)?;
         Ok(true)
+    }
+
+    /// ext4_convert_inline_data for a directory: entries (plus "." and
+    /// "..") move into a real directory block.
+    fn convert_inline_dir(&mut self, dir: u32) -> Result<()> {
+        let inode = self.inode(dir)?;
+        let ents = self.fs.read_dir_raw(&inode)?;
+        let ft = self.has_filetype();
+        let byte = |t: FileType| match t {
+            FileType::Regular => 1,
+            FileType::Directory => 2,
+            FileType::CharDevice => 3,
+            FileType::BlockDevice => 4,
+            FileType::Fifo => 5,
+            FileType::Socket => 6,
+            FileType::Symlink => 7,
+            FileType::Unknown => 0,
+        };
+        let mut list: Vec<(u32, u8, Vec<u8>)> = Vec::with_capacity(ents.len());
+        for name in [&b"."[..], b".."] {
+            if let Some(e) = ents.iter().find(|e| e.name == name) {
+                list.push((e.inode, if ft { 2 } else { 0 }, e.name.clone()));
+            }
+        }
+        for e in ents.iter().filter(|e| e.name != b"." && e.name != b"..") {
+            list.push((e.inode, if ft { byte(e.file_type) } else { 0 }, e.name.clone()));
+        }
+        self.destroy_inline_data(dir)?;
+        let bs = self.fs.block_size;
+        let goal = self.inode_goal(dir);
+        let (p, _) = self.alloc_blocks(goal, 1)?[0];
+        self.store_extents(dir, vec![Ext { l: 0, p, len: 1, uninit: false }], Vec::new(), bs)?;
+        self.write_leaf(dir, 0, p, &list)
     }
 
     /// Append one empty leaf block to a directory: (logical, physical).

@@ -73,7 +73,7 @@ Every metadata change is journaled (JBD2, crash-safe), file data is written
 in `data=ordered` fashion, and all metadata_csum checksums are maintained.
 See [docs/WRITE_SUPPORT.md](docs/WRITE_SUPPORT.md) for the design, what is
 supported and how it is tested. Only use it on data you have backed up.
-Not writable yet: inline-data files, encrypted and casefolded directories; filesystems with
+Not writable: encrypted and casefolded directories; filesystems with
 bigalloc, quota, verity or pending orphans are refused for read-write.
 
 ## Not yet

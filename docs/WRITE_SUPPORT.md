@@ -78,7 +78,13 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   triple indirect; nodes reused/allocated/freed, journaled as metadata);
   on filesystems without the extents feature new files are block-mapped
   too. fallocate on block-mapped files is refused (EOPNOTSUPP, as in the
-  kernel). Not yet: inline-data files (refused with Unsupported).
+  kernel). Inline-data files and directories are converted on first
+  write like ext4_convert_inline_data: the bytes (or entries plus "." and
+  "..") move to a real block, the system.data ibody xattr is removed with
+  the kernel's value-compaction rules (other xattrs such as SELinux labels
+  are preserved), the flag is cleared and an extent tree started. Tested on
+  a synthetic inline file and on every inline file/dir of the e2fsprogs
+  inline images (examples/inline_probe.rs): clean images stay clean.
   Note: ext4-view 0.9.3 ignores the unwritten flag of extents, so it is
   not used as an oracle for files with preallocated ranges.
 * **Phase 5 (namespace): done** for extent-mapped directories.
@@ -97,8 +103,8 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   hash placement, validated against e2fsprogs' htree test images (clean
   ones clean, broken ones flagged like e2fsck). Kernel link-count rules
   (dir_nlink overflow to 1), random i_generation, crtime, flag
-  inheritance, xattr-block refcounts on delete. Refused: encrypted,
-  casefold and inline-data directories. Verified with
+  inheritance, xattr-block refcounts on delete. Refused: encrypted and
+  casefold directories. Verified with
   fsck-lite, whole-tree comparison against ext4-view, a namespace model
   over 250 random rounds, a 10,000-entry htree directory, and a crash sweep
   of a multi-operation transaction (all-or-nothing at 64 crash points).
@@ -119,6 +125,10 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   small files, disk-full abort): afterwards checksums, fsck-lite and a full
   ext4-view walk are all clean. `--stop-file` gives scripts a clean
   unmount.
+* **Unjournaled rw (opt-in): done.** `RwOptions { allow_no_journal }` /
+  `--allow-no-journal`: ext2-style in-place metadata writes with
+  barriers; the clean flag is cleared while mounted. With it the e2fsprogs
+  corpus write workload is clean on all 74 eligible images.
 * **Group commit (performance): done.** `Ext4::set_group_commit(interval)`
   batches committed transactions in memory (visible to all reads at once)
   and writes them as one journal transaction when the interval passes, the

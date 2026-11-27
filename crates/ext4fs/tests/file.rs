@@ -448,3 +448,96 @@ fn large_file_feature_is_set_on_first_big_file() {
     assert!(fs.superblock().has_ro_compat(0x2), "large_file must be set by a 3 GiB file");
     assert_clean(&fs, "after large_file");
 }
+
+/// Build an inline-data file in a copy of test_disk1 exactly as the kernel
+/// lays it out (INCOMPAT_INLINE_DATA, EXT4_INLINE_DATA_FL, bytes in i_block,
+/// a "system.data" ibody xattr), plus an unrelated "user.keep" xattr that
+/// must survive the conversion.
+fn inline_image() -> (Vec<u8>, u32) {
+    let mut img = load_image("test_disk1");
+    let fs = Ext4::open(Arc::new(img.clone())).unwrap();
+    let ino = fs.resolve_path(b"/empty_file").unwrap();
+    let (blk, off) = fs.inode_location(ino).unwrap();
+    let seed = fs.csum_seed().unwrap();
+    let bs = fs.block_size() as usize;
+    let isz = fs.superblock().inode_size as usize;
+    drop(fs);
+    let at = blk as usize * bs + off;
+    let raw = &mut img[at..at + isz];
+    let flags = (u32::from_le_bytes(raw[0x20..0x24].try_into().unwrap()) & !0x80000) | 0x1000_0000;
+    raw[0x20..0x24].copy_from_slice(&flags.to_le_bytes());
+    raw[0x28..0x64].fill(0);
+    raw[0x28..0x2F].copy_from_slice(b"inline!");
+    raw[0x04..0x08].copy_from_slice(&7u32.to_le_bytes());
+    let extra = u16::from_le_bytes([raw[0x80], raw[0x81]]) as usize;
+    let start = 128 + extra;
+    let base = start + 4;
+    raw[start..isz].fill(0);
+    raw[start..start + 4].copy_from_slice(&0xEA02_0000u32.to_le_bytes());
+    // entry 1: system.data, empty value
+    let e1 = base;
+    raw[e1] = 4;
+    raw[e1 + 1] = 7;
+    raw[e1 + 16..e1 + 20].copy_from_slice(b"data");
+    // entry 2: user.keep = "value", value stored at the end of the ibody
+    let e2 = e1 + 20;
+    let voff = isz - 8 - base;
+    raw[e2] = 4;
+    raw[e2 + 1] = 1;
+    raw[e2 + 2..e2 + 4].copy_from_slice(&(voff as u16).to_le_bytes());
+    raw[e2 + 8..e2 + 12].copy_from_slice(&5u32.to_le_bytes());
+    raw[e2 + 16..e2 + 20].copy_from_slice(b"keep");
+    raw[base + voff..base + voff + 5].copy_from_slice(b"value");
+    ext4fs::verify::stamp_inode(seed, ino, raw);
+    // Superblock: INCOMPAT_INLINE_DATA.
+    let sb = &mut img[1024..2048];
+    let inc = u32::from_le_bytes(sb[0x60..0x64].try_into().unwrap()) | 0x8000;
+    sb[0x60..0x64].copy_from_slice(&inc.to_le_bytes());
+    ext4fs::verify::stamp_superblock(sb);
+    (img, ino)
+}
+
+/// "user.keep"'s value as stored in the raw inode, if present.
+fn keep_xattr(img: &[u8], ino: u32) -> Option<Vec<u8>> {
+    let fs = Ext4::open(Arc::new(img.to_vec())).unwrap();
+    let (blk, off) = fs.inode_location(ino).unwrap();
+    let at = blk as usize * fs.block_size() as usize + off;
+    let raw = &img[at..at + fs.superblock().inode_size as usize];
+    let extra = u16::from_le_bytes([raw[0x80], raw[0x81]]) as usize;
+    let base = 128 + extra + 4;
+    let mut p = base;
+    while u32::from_le_bytes(raw[p..p + 4].try_into().unwrap()) != 0 {
+        let nl = raw[p] as usize;
+        if raw[p + 1] == 1 && &raw[p + 16..p + 16 + nl] == b"keep" {
+            let vo = u16::from_le_bytes([raw[p + 2], raw[p + 3]]) as usize;
+            let vs = u32::from_le_bytes(raw[p + 8..p + 12].try_into().unwrap()) as usize;
+            return Some(raw[base + vo..base + vo + vs].to_vec());
+        }
+        if raw[p + 1] == 7 && &raw[p + 16..p + 16 + nl] == b"data" {
+            panic!("system.data still present");
+        }
+        p += (16 + nl + 3) & !3;
+    }
+    None
+}
+
+#[test]
+fn inline_data_file_is_converted_on_write() {
+    let (img, ino) = inline_image();
+    // The synthetic inline file reads back and checks clean.
+    let fs = Ext4::open(Arc::new(img.clone())).unwrap();
+    assert_eq!(content(&fs, ino), b"inline!");
+    assert_clean(&fs, "synthetic inline file");
+    drop(fs);
+    let dev = Arc::new(MemDevice::new(img));
+    let fs = Ext4::open_rw(dev.clone()).unwrap();
+    let mut t = fs.begin().unwrap();
+    t.write_file(ino, 7, b" and more").unwrap();
+    fs.commit(t).unwrap();
+    assert_eq!(content(&fs, ino), b"inline! and more");
+    let i = fs.read_inode(ino).unwrap();
+    assert!(!i.has_flag(0x1000_0000) && i.has_flag(0x80000), "now extent-mapped");
+    assert_clean(&fs, "after inline conversion");
+    let out = closed_image(&dev, fs);
+    assert_eq!(keep_xattr(&out, ino).as_deref(), Some(&b"value"[..]), "other xattr lost");
+}

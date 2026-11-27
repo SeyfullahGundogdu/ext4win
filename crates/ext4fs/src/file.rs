@@ -126,7 +126,7 @@ impl<'a> Transaction<'a> {
             return Err(Error::Encrypted);
         }
         if inode.has_flag(FL_INLINE_DATA) {
-            return Err(Error::Unsupported("writing inline-data files is not supported yet".into()));
+            return self.convert_inline_file(ino);
         }
         if !inode.has_flag(FL_EXTENTS) {
             let mapped = (0..15).any(|i| le32(&inode.i_block, i * 4) != 0);
@@ -146,6 +146,41 @@ impl<'a> Transaction<'a> {
             return self.inode(ino);
         }
         Ok(inode)
+    }
+
+    /// Drop an inode's inline data (ext4_destroy_inline_data_nolock): remove
+    /// the system.data xattr, clear i_block and the flag, start an empty
+    /// extent tree (or block map). Returns the inline bytes it held.
+    pub(crate) fn destroy_inline_data(&mut self, ino: u32) -> Result<Vec<u8>> {
+        let inode = self.inode(ino)?;
+        let mut data = inode.i_block.to_vec();
+        if let Some(x) = inode.inline_xattr(7, b"data") {
+            data.extend_from_slice(x);
+        }
+        let extents = self.fs.sb.has_incompat(INCOMPAT_EXTENTS);
+        self.update_inode(ino, |raw| {
+            crate::inode::ibody_remove_xattr(raw, 7, b"data");
+            raw[0x28..0x64].fill(0);
+            let mut f = le32(raw, 0x20) & !FL_INLINE_DATA;
+            if extents {
+                f |= FL_EXTENTS;
+                raw[0x28..0x2A].copy_from_slice(&EXT_MAGIC.to_le_bytes());
+                raw[0x2C..0x2E].copy_from_slice(&4u16.to_le_bytes());
+            }
+            raw[0x20..0x24].copy_from_slice(&f.to_le_bytes());
+        })?;
+        Ok(data)
+    }
+
+    /// ext4_convert_inline_data for a regular file: move its bytes to a block.
+    fn convert_inline_file(&mut self, ino: u32) -> Result<Inode> {
+        let size = self.inode(ino)?.size as usize;
+        let mut data = self.destroy_inline_data(ino)?;
+        data.truncate(size);
+        if !data.is_empty() {
+            self.write_file(ino, 0, &data)?;
+        }
+        self.inode(ino)
     }
 
     /// All leaf extents plus the tree's node blocks, from this transaction's view.

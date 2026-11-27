@@ -184,3 +184,70 @@ impl Inode {
         None
     }
 }
+
+/// Remove one extended attribute stored in the inode body (ibody), like
+/// the removal path of the kernel's ext4_xattr_set_entry: values stored
+/// below the removed one move up, their offsets are adjusted, and the entry
+/// list is compacted. Returns whether the attribute existed.
+pub(crate) fn ibody_remove_xattr(raw: &mut [u8], name_index: u8, name: &[u8]) -> bool {
+    use crate::util::{le16, le32};
+    let extra = if raw.len() > 128 { usize::from(le16(raw, 0x80)) } else { return false };
+    let start = 128 + extra;
+    if start + 4 > raw.len() || le32(raw, start) != 0xEA02_0000 {
+        return false;
+    }
+    let base = start + 4; // value offsets are relative to the first entry
+    let end = raw.len();
+    // Locate entries.
+    let mut entries = Vec::new(); // (offset, len)
+    let mut p = base;
+    while p + 4 <= end && le32(raw, p) != 0 {
+        if p + 16 > end {
+            return false;
+        }
+        let nl = usize::from(raw[p]);
+        let len = (16 + nl + 3) & !3;
+        if p + len > end {
+            return false;
+        }
+        entries.push((p, len));
+        p += len;
+    }
+    let last = p; // terminator position
+    let Some(&(here, here_len)) = entries.iter().find(|&&(e, _)| {
+        let nl = usize::from(raw[e]);
+        raw[e + 1] == name_index && raw.get(e + 16..e + 16 + nl) == Some(name)
+    }) else {
+        return false;
+    };
+    let offs = usize::from(le16(raw, here + 2));
+    let inum = le32(raw, here + 4);
+    let size = le32(raw, here + 8) as usize;
+    if inum == 0 && size > 0 {
+        let old = (size + 3) & !3;
+        // Lowest value offset among entries holding in-inode values.
+        let min_offs = entries
+            .iter()
+            .filter(|&&(e, _)| le32(raw, e + 4) == 0 && le32(raw, e + 8) > 0)
+            .map(|&(e, _)| usize::from(le16(raw, e + 2)))
+            .min()
+            .unwrap_or(offs);
+        let first_val = base + min_offs;
+        let val = base + offs;
+        if val + old <= end && first_val <= val {
+            raw.copy_within(first_val..val, first_val + old);
+            raw[first_val..first_val + old].fill(0);
+            for &(e, _) in &entries {
+                let o = usize::from(le16(raw, e + 2));
+                if le32(raw, e + 4) == 0 && le32(raw, e + 8) > 0 && o < offs {
+                    raw[e + 2..e + 4].copy_from_slice(&((o + old) as u16).to_le_bytes());
+                }
+            }
+        }
+    }
+    // Drop the entry: move the rest (and the terminator) down.
+    raw.copy_within(here + here_len..last + 4, here);
+    let new_last = last - here_len;
+    raw[new_last + 4..last + 4].fill(0);
+    true
+}
