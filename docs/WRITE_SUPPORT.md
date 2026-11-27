@@ -150,6 +150,17 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   read-only), checksums and fsck-lite clean, 3,205 files byte-exact, 1
   in-flight file truncated, 0 corrupted.
 * `scripts/winfsp_rw_smoke.ps1`: the Windows-API smoke test used above.
+* **Randomized Windows-API stress** (`scripts/winfsp_random_stress.py`):
+  8 threads x 10,000 random create/append/overwrite/truncate/rename/move/
+  mkdir/rmdir/delete operations on a mounted 3 GiB (1 KiB-block) image,
+  mirrored on an NTFS shadow tree: 0 outcome mismatches, 0 tree
+  differences; afterwards checksums, fsck-lite and ext4-view all clean.
+  The same run on a nearly full image hit ENOSPC under concurrency and the
+  image stayed fully consistent.
+* Performance notes: a cold first read on Windows costs roughly the same
+  on the ext4 mount as on NTFS (it is dominated by antivirus scanning of
+  newly opened files, measured 24.8 s vs 0.25 s warm for 2,556 files on
+  NTFS).
 
 ## Phases
 
