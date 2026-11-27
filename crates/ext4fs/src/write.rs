@@ -103,6 +103,11 @@ impl<'a> Transaction<'a> {
         Ok(self.block_mut(n)?)
     }
 
+    /// The blocks this transaction holds copies of.
+    pub(crate) fn held_blocks(&self) -> std::collections::BTreeSet<u64> {
+        self.blocks.keys().copied().collect()
+    }
+
     /// A block to modify. The first access copies it from disk.
     pub fn block_mut(&mut self, n: u64) -> Result<&mut [u8]> {
         if !self.blocks.contains_key(&n) {
@@ -399,15 +404,13 @@ impl Ext4 {
             g.meta.len() + 3 * g.frees.len() + 8
         };
         if current + incoming > cap / 2 {
-            // The group's deferred frees would be applied (to the bitmaps,
-            // descriptors and superblock) while it is written, but this
-            // transaction holds copies of those blocks made without them:
-            // writing it afterwards would undo the frees. Hand them to this
-            // transaction instead, which applies them on top of its view.
-            let frees = std::mem::take(&mut self.group.lock().unwrap().frees);
-            txn.pending_frees.extend(frees);
+            // Writing the group applies its deferred frees to the bitmaps,
+            // descriptors and superblock, but this transaction holds copies
+            // of some of those blocks made without them: writing it
+            // afterwards would undo the frees. Rebase those copies.
+            let frees = self.group.lock().unwrap().frees.clone();
             self.sync_locked()?;
-            let incoming = txn.blocks.len() + 3 * txn.pending_frees.len() + 8;
+            txn.rebase_frees(&frees)?;
             if incoming > cap / 2 {
                 // Too big to batch: write it on its own, synchronously.
                 return self.commit_now(txn);

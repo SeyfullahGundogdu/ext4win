@@ -664,3 +664,51 @@ fn group_commit_forced_flush_keeps_deferred_frees() {
     assert!(r.is_clean(), "{n} dirs: {:?}", &r.problems[..r.problems.len().min(5)]);
     assert!(out.resolve_path(b"/holes").is_err());
 }
+
+#[test]
+fn group_commit_forced_flush_is_crash_consistent() {
+    // Same shape as above, with power cuts during the group write and the
+    // big transaction: every crash point must be fully clean (no leaks).
+    let img = load_image("test_disk1");
+    let nd = || ext4fs::NewInode { mode: 0o755, uid: 0, gid: 0 };
+    let run = |crash_at: usize| {
+        let dev = Arc::new(CrashDevice::new(img.clone(), crash_at));
+        if let Ok(fs) = Ext4::open_rw(dev.clone()) {
+            let cap = fs.transaction_capacity();
+            let per_block = (fs.block_size() / u64::from(fs.superblock().inode_size)) as usize;
+            let _ = (|| -> ext4fs::Result<()> {
+                fs.set_group_commit(Some(std::time::Duration::from_secs(3600)))?;
+                let mut t = fs.begin()?;
+                t.unlink(ext4fs::ROOT_INO, b"holes")?;
+                let d = t.mkdir(ext4fs::ROOT_INO, b"many", nd())?;
+                fs.commit(t)?;
+                let n = (cap / 2 + 50) * per_block / (per_block + 1) + 50;
+                let mut t = fs.begin()?;
+                for k in 0..n {
+                    t.mkdir(d, format!("d{k}").as_bytes(), nd())?;
+                }
+                fs.commit(t)?;
+                fs.sync()
+            })();
+            let _ = fs.close();
+        }
+        dev
+    };
+    let w = run(usize::MAX).write_count();
+    let mut seen = std::collections::BTreeSet::new();
+    for n in (0..=w).step_by((w / 40).max(1)).chain([w]) {
+        for keep_all in [true, false] {
+            let mut flip = false;
+            let out = run(n).power_loss(|_| {
+                flip = !flip;
+                keep_all || flip
+            });
+            let fs = Ext4::open(Arc::new(out)).unwrap();
+            let r = fs.check().unwrap();
+            assert!(r.is_clean(), "crash {n}/{w}: {:?}", &r.problems[..r.problems.len().min(5)]);
+            seen.insert((fs.resolve_path(b"/holes").is_ok(), fs.resolve_path(b"/many/d0").is_ok()));
+        }
+    }
+    eprintln!("{w} writes; states {seen:?}");
+    assert!(seen.contains(&(false, true)), "final state never reached");
+}

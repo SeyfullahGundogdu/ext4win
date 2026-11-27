@@ -490,6 +490,55 @@ impl<'a> Transaction<'a> {
     }
 
     /// Release all deferred frees (called by commit).
+    /// Frees that were just made durable underneath this transaction (a
+    /// group written while it was open): apply them to the copies of
+    /// bitmap, descriptor and superblock blocks it already holds. Blocks it
+    /// does not hold are read fresh and already include them.
+    pub(crate) fn rebase_frees(&mut self, frees: &[(u64, u64)]) -> Result<()> {
+        let fs = self.fs;
+        let bs = fs.block_size;
+        let sb_blk = SUPERBLOCK_OFFSET / bs;
+        // Decide on the copies held *now*: every block a transaction reads
+        // becomes part of it, and copies read from here on are fresh.
+        let held = self.held_blocks();
+        let mut total = 0i64;
+        for &(start, len) in frees {
+            let mut b = start;
+            while b < start + len {
+                let g = fs.group_of_block(b);
+                let first = fs.group_first_block(g);
+                let end = (first + fs.group_block_count(g)).min(start + len);
+                let (dblk, _) = fs.group_desc_location(g);
+                let bm_blk = fs.group_desc(g)?.block_bitmap;
+                let (has_bm, has_d) = (held.contains(&bm_blk), held.contains(&dblk));
+                if has_bm {
+                    let d = self.desc(g)?;
+                    if d.block_bitmap != bm_blk {
+                        return corrupt("rebase: block bitmap moved");
+                    }
+                    let bm = self.block_mut(d.block_bitmap)?;
+                    for x in b..end {
+                        if !bit(bm, x - first) {
+                            return corrupt(format!("rebase: block {x} already free"));
+                        }
+                        set_bit(bm, x - first, false);
+                    }
+                }
+                if has_d {
+                    let mut d = self.desc(g)?;
+                    d.free_blocks += (end - b) as u32;
+                    self.put_desc(g, &d)?;
+                }
+                b = end;
+            }
+            total += len as i64;
+        }
+        if held.contains(&sb_blk) {
+            self.sb_adjust(total, 0)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn apply_pending_frees(&mut self) -> Result<()> {
         let frees = std::mem::take(&mut self.pending_frees);
         for (s, l) in frees {

@@ -174,14 +174,22 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   transaction still held pre-free copies of the bitmap/descriptor/
   superblock blocks; writing it afterwards undid the frees (descriptor and
   bitmap free counts disagreeing in every group, leaked blocks, and file
-  content differences after block reuse). The frees now move into that
-  transaction; `begin()` also writes a nearly full group first, and
+  content differences after block reuse). Now the waiting transaction's
+  copies of exactly those blocks are rebased onto the frees after the group
+  is written (`rebase_frees`), so both writes stay individually
+  consistent; `begin()` also writes a nearly full group first, and
   `commit()` holds the transaction lock until its changes are in the group.
   Regression test `group_commit_forced_flush_keeps_deferred_frees` (fails
-  without the fix). Reads that straddle a device write are retried and not
+  without the fix) and a crash sweep of that path
+  (`group_commit_forced_flush_is_crash_consistent`: clean, no leaks, at
+  every sampled power cut, reordered cache included). Reads that straddle a device write are retried and not
   cached (cache generation counter). Afterwards: smoke test plus 4x2,000
   random ops on fresh metadata_csum, crc16 (uninit_bg) and ext3 images
-  through Windows, all clean. `EXT4WIN_DEBUG_ACCT=1` reports the first
+  through Windows, all clean; likewise every other writable matrix image
+  (2 KiB blocks, block-mapped, ext2 and no-journal unjournaled, 128-byte
+  inodes, 32-bit, inline_data, meta_bg, large_dir, no flex_bg/dir_index/
+  filetype/sparse_super, sparse_super2, tiny journal, no checksums,
+  csum_seed). `EXT4WIN_DEBUG_ACCT=1` reports the first
   operation after which descriptor and bitmap counts disagree.
 * On ext2/ext3 (block-mapped files) the Windows allocation size is only a
   hint and ignored (fallocate is EOPNOTSUPP there); creating files with an
