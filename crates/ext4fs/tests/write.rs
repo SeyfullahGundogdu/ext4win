@@ -712,3 +712,21 @@ fn group_commit_forced_flush_is_crash_consistent() {
     eprintln!("{w} writes; states {seen:?}");
     assert!(seen.contains(&(false, true)), "final state never reached");
 }
+
+#[test]
+fn lifetime_writes_are_counted_in_the_superblock() {
+    let kib = |img: &[u8]| u64::from_le_bytes(img[1024 + 0x178..1024 + 0x180].try_into().unwrap());
+    let img = load_image("test_disk1");
+    let before = kib(&img);
+    let dev = Arc::new(MemDevice::new(img));
+    let fs = Ext4::open_rw(dev.clone()).unwrap();
+    let mut t = fs.begin().unwrap();
+    let f = t.create(ext4fs::ROOT_INO, b"lifetime", ni()).unwrap();
+    t.write_file(f, 0, &vec![7u8; 1 << 20]).unwrap();
+    fs.commit(t).unwrap();
+    fs.close().unwrap();
+    let after = kib(&dev.snapshot());
+    // 1 MiB of data plus journal and metadata blocks.
+    assert!(after >= before + 1024 && after < before + 1024 + 512, "{before} -> {after}");
+    assert!(Ext4::open(Arc::new(dev.snapshot())).unwrap().verify_checksums().unwrap().failures.is_empty());
+}

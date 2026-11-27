@@ -137,6 +137,8 @@ pub struct Ext4 {
     pub(crate) unjournaled: bool,
     /// A write failed (unjournaled mode): stop writing, leave fsck-needed.
     pub(crate) failed: std::sync::atomic::AtomicBool,
+    /// Bytes written to the device not yet added to s_kbytes_written.
+    pub(crate) written: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Ext4 {
@@ -183,6 +185,7 @@ impl Ext4 {
             group_cfg: Mutex::new(None),
             unjournaled: false,
             failed: std::sync::atomic::AtomicBool::new(false),
+            written: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
         fs.load_group_descriptors()?;
 

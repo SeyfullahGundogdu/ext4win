@@ -54,6 +54,32 @@ fn now_secs() -> u32 {
         .unwrap_or(0)
 }
 
+/// Counts bytes written, for the superblock's s_kbytes_written.
+struct CountingDevice {
+    inner: Arc<dyn BlockDeviceMut>,
+    n: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl BlockDevice for CountingDevice {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.inner.read_exact_at(offset, buf)
+    }
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+}
+
+impl BlockDeviceMut for CountingDevice {
+    fn write_all_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+        self.inner.write_all_at(offset, buf)?;
+        self.n.fetch_add(buf.len() as u64, Ordering::SeqCst);
+        Ok(())
+    }
+    fn flush(&self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Options for `Ext4::open_rw_with`.
 #[derive(Debug, Clone, Default)]
 pub struct RwOptions {
@@ -197,7 +223,7 @@ impl Ext4 {
             return Err(Error::Unsupported("needs_recovery set without a journal; run e2fsck".into()));
         }
         fs.check_writable()?;
-        fs.wdev = Some(dev);
+        fs.wdev = Some(Arc::new(CountingDevice { inner: dev, n: fs.written.clone() }));
         if !journaled {
             fs.unjournaled = true;
             return fs.finish_rw_open(false);
@@ -661,11 +687,20 @@ impl Ext4 {
         let mut raw = [0u8; 1024];
         self.read_bytes(SUPERBLOCK_OFFSET, &mut raw)?;
         f(&mut raw);
+        // s_kbytes_written: lifetime KiB written, kept up to date on every
+        // superblock write like ext4_commit_super (remainder carried).
+        // This superblock write itself is the 1024 added here.
+        let bytes = self.written.swap(0, Ordering::SeqCst) + 1024;
+        let kib = bytes / 1024;
+        self.written.fetch_add(bytes % 1024, Ordering::SeqCst);
+        let old = u64::from_le_bytes(raw[0x178..0x180].try_into().unwrap());
+        raw[0x178..0x180].copy_from_slice(&old.saturating_add(kib).to_le_bytes());
         raw[0x30..0x34].copy_from_slice(&now_secs().to_le_bytes()); // s_wtime
         if self.sb.has_ro_compat(RO_COMPAT_METADATA_CSUM) {
             verify::stamp_superblock(&mut raw);
         }
         dev.write_all_at(SUPERBLOCK_OFFSET, &raw)?;
+        self.written.fetch_sub(1024, Ordering::SeqCst); // already counted above
         dev.flush()?;
         self.cache.lock().unwrap().update(SUPERBLOCK_OFFSET / self.block_size, None);
         Superblock::parse(&raw)
