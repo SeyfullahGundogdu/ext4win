@@ -218,6 +218,13 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   64 MiB metadata_csum image driven to full (7,418 ENOSPC refusals, 15,536
   of 16,384 blocks used): clean, descriptor/bitmap counts agreed after
   every operation (EXT4WIN_DEBUG_ACCT).
+* Randomized crash fuzzing (`examples/crashfuzz.rs`): a seeded random
+  workload (create with preallocation, writes, truncates, renames incl.
+  replace, unlinks, mkdirs, occasional syncs) under group commit on a
+  CrashDevice, power cut at 40 random points per seed, write cache kept in
+  order or randomly reordered/lost. 21 journaled mke2fs feature
+  combinations x 6 seeds x 300 ops: 10,080 crash images, every one opens
+  (journal replay) and is clean under fsck-lite and the checksum verifier.
 * On ext2/ext3 (block-mapped files) the Windows allocation size is only a
   hint and ignored (fallocate is EOPNOTSUPP there); creating files with an
   allocation size used to fail on such filesystems.
