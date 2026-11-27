@@ -228,7 +228,9 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   The same on the 23 journaled, clean e2fsprogs test images (3 seeds x
   150 ops x 20 cuts x 2 cache modes each; several hit ENOSPC): all clean.
   Longer soak (30 seeds x 400 ops x 30 cuts x 2 modes) on the tiny-journal,
-  1 KiB-block, crc16 and ext3 images: 7,200 crash images, all clean.
+  1 KiB-block, crc16 and ext3 images: 7,200 crash images, all clean; and
+  (20 seeds x 400 ops x 25 cuts x 2) on inline_data, meta_bg, large_dir,
+  block-mapped and 128-byte-inode images: 5,000 more, all clean.
 * Superblock bookkeeping like the kernel: mount count, s_mtime/s_wtime,
   VALID cleared while mounted, needs_recovery while journaled-mounted,
   free counters recomputed at mount, s_max_mnt_count 0 -> 20
