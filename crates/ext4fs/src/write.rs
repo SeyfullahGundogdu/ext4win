@@ -345,6 +345,17 @@ impl Ext4 {
             return Err(Error::Unsupported("an earlier write failed; filesystem left for recovery".into()));
         }
         let lock = self.txn_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Write a nearly full group now, before anything reads it into a
+        // new transaction (see `commit`).
+        if self.group_cfg.lock().unwrap().is_some() {
+            let size = {
+                let g = self.group.lock().unwrap();
+                g.meta.len() + 3 * g.frees.len() + 8
+            };
+            if size > self.transaction_capacity() / 4 {
+                self.sync_locked()?;
+            }
+        }
         Ok(Transaction { fs: self, blocks: BTreeMap::new(), data: BTreeMap::new(), pending_frees: Vec::new(), _lock: Some(lock) })
     }
 
@@ -375,30 +386,36 @@ impl Ext4 {
         let Some(interval) = interval else {
             return self.commit_now(txn);
         };
+        // The transaction lock stays held until the changes are in the
+        // group (and the cache): a transaction that began in between would
+        // read the old bitmaps/descriptors and overwrite these changes.
         let mut txn = txn;
-        let meta = std::mem::take(&mut txn.blocks);
-        let data = std::mem::take(&mut txn.data);
-        let frees = std::mem::take(&mut txn.pending_frees);
-        drop(txn); // release the transaction lock
         // Keep each group well inside the journal: frees touch bitmaps,
         // descriptors and the superblock, so leave generous room.
         let cap = self.transaction_capacity();
-        let incoming = meta.len() + 3 * frees.len() + 8;
+        let incoming = txn.blocks.len() + 3 * txn.pending_frees.len() + 8;
         let current = {
             let g = self.group.lock().unwrap();
             g.meta.len() + 3 * g.frees.len() + 8
         };
         if current + incoming > cap / 2 {
-            self.sync()?;
+            // The group's deferred frees would be applied (to the bitmaps,
+            // descriptors and superblock) while it is written, but this
+            // transaction holds copies of those blocks made without them:
+            // writing it afterwards would undo the frees. Hand them to this
+            // transaction instead, which applies them on top of its view.
+            let frees = std::mem::take(&mut self.group.lock().unwrap().frees);
+            txn.pending_frees.extend(frees);
+            self.sync_locked()?;
+            let incoming = txn.blocks.len() + 3 * txn.pending_frees.len() + 8;
             if incoming > cap / 2 {
                 // Too big to batch: write it on its own, synchronously.
-                let mut t = self.begin()?;
-                t.blocks = meta;
-                t.data = data;
-                t.pending_frees = frees;
-                return self.commit_now(t);
+                return self.commit_now(txn);
             }
         }
+        let meta = std::mem::take(&mut txn.blocks);
+        let data = std::mem::take(&mut txn.data);
+        let frees = std::mem::take(&mut txn.pending_frees);
         {
             let mut g = self.group.lock().unwrap();
             let mut cache = self.cache.lock().unwrap();
@@ -415,6 +432,7 @@ impl Ext4 {
             g.since.get_or_insert_with(std::time::Instant::now);
             self.pending_any.store(true, Ordering::SeqCst);
         }
+        drop(txn); // release the transaction lock
         let due = self.group.lock().unwrap().since.is_some_and(|t| t.elapsed() >= interval);
         if due {
             self.sync()?;
@@ -438,6 +456,11 @@ impl Ext4 {
             return Ok(());
         }
         let _guard = self.txn_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.sync_locked()
+    }
+
+    /// `sync` with the transaction lock already held by the caller.
+    fn sync_locked(&self) -> Result<()> {
         {
             // Move group -> flushing atomically w.r.t. readers (same lock
             // order as patch_pending), keeping it visible while written.
@@ -467,7 +490,13 @@ impl Ext4 {
             }
         }
         let r = self.commit_now(t);
-        *self.flushing.lock().unwrap() = GroupState::default();
+        {
+            // Readers patch under the flushing lock and then check the cache
+            // generation: bump it before they can see the group gone.
+            let mut f = self.flushing.lock().unwrap();
+            *f = GroupState::default();
+            self.cache.lock().unwrap().gen += 1;
+        }
         if self.group.lock().unwrap().is_empty() {
             self.pending_any.store(false, Ordering::SeqCst);
         }

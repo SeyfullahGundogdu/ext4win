@@ -219,6 +219,21 @@ impl Volume {
         if let Err(e) = self.fs.sync_if_due() {
             eprintln!("[ext4win] background commit failed: {e}");
         }
+        self.debug_acct("flush tick");
+    }
+
+    /// Debug aid (EXT4WIN_DEBUG_ACCT): report the first operation after
+    /// which descriptor and bitmap free counts disagree.
+    fn debug_acct(&self, what: &str) {
+        static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("EXT4WIN_DEBUG_ACCT").is_some()) || SEEN.load(Ordering::SeqCst) {
+            return;
+        }
+        let bad = self.fs.debug_accounting();
+        if !bad.is_empty() && !SEEN.swap(true, Ordering::SeqCst) {
+            eprintln!("[acct] after {what}: {}", bad.join("; "));
+        }
     }
 
     /// Run one change as a committed transaction.
@@ -233,6 +248,7 @@ impl Volume {
             self.fs.commit(t)?;
             Ok(r)
         })();
+        self.debug_acct(what);
         // Even a failed commit may have changed what is cached.
         self.version.fetch_add(1, Ordering::SeqCst);
         self.dirs.lock().unwrap().clear();
@@ -1037,7 +1053,7 @@ unsafe extern "C" fn rw_create(
             if !dir && alloc_size > 0 {
                 // Allocation hint: preallocate (unwritten, beyond EOF) for
                 // contiguity; trimmed again at cleanup.
-                t.fallocate(ino, 0, alloc_size, true)?;
+                alloc_hint(t, ino, 0, alloc_size)?;
             }
             Ok(ino)
         }) {
@@ -1070,7 +1086,7 @@ unsafe extern "C" fn rw_overwrite(fs: Fs, ctx: *mut c_void, attrs: u32, replace:
         let r = v.txn("overwrite", |t| {
             t.truncate(ino, 0)?;
             if alloc_size > 0 {
-                t.fallocate(ino, 0, alloc_size, true)?;
+                alloc_hint(t, ino, 0, alloc_size)?;
             }
             if replace != 0 || attrs & FILE_ATTRIBUTE_READONLY != 0 {
                 let mode = t.inode(ino)?.permissions();
@@ -1258,6 +1274,17 @@ unsafe extern "C" fn rw_set_basic_info(
     })
 }
 
+/// Windows allocation size: preallocate beyond EOF where the filesystem can
+/// (extent files); block-mapped files (ext2/ext3) cannot hold unwritten
+/// blocks, so there it is only a hint and ignored, as Linux returns
+/// EOPNOTSUPP from fallocate. fallocate refuses before changing anything.
+fn alloc_hint(t: &mut Transaction<'_>, ino: u32, off: u64, len: u64) -> ext4fs::Result<()> {
+    match t.fallocate(ino, off, len, true) {
+        Err(Error::Unsupported(_)) => Ok(()),
+        r => r,
+    }
+}
+
 unsafe extern "C" fn rw_set_file_size(fs: Fs, ctx: *mut c_void, new_size: u64, set_alloc: u8, fi: *mut FileInfo) -> NTSTATUS {
     guard(|| {
         let v = vol(fs);
@@ -1270,7 +1297,7 @@ unsafe extern "C" fn rw_set_file_size(fs: Fs, ctx: *mut c_void, new_size: u64, s
                 if new_size < size {
                     t.truncate(ino, new_size)
                 } else if new_size > size {
-                    t.fallocate(ino, size, new_size - size, true)
+                    alloc_hint(t, ino, size, new_size - size)
                 } else {
                     Ok(())
                 }

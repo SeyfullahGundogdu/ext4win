@@ -630,3 +630,37 @@ fn unjournaled_ext2_writes_when_allowed() {
     let b = view.read("/big_file").unwrap();
     assert_eq!(&b[5_000_000..5_000_010], b"ext2 write");
 }
+
+#[test]
+fn group_commit_forced_flush_keeps_deferred_frees() {
+    // Frees queued in the open group are applied when it is written. A
+    // transaction too big to batch forces that write; it was built from the
+    // group's (pre-free) bitmaps, so writing it afterwards used to undo the
+    // frees: descriptor and bitmap counts disagreed and blocks leaked.
+    let dev = Arc::new(MemDevice::new(load_image("test_disk1")));
+    let fs = Ext4::open_rw(dev.clone()).unwrap();
+    let cap = fs.transaction_capacity();
+    let sb = fs.superblock().clone();
+    let per_block = (fs.block_size() / u64::from(sb.inode_size)) as usize;
+    let mut t = fs.begin().unwrap();
+    let d = t.mkdir(ext4fs::ROOT_INO, b"many", ext4fs::NewInode { mode: 0o755, uid: 0, gid: 0 }).unwrap();
+    fs.commit(t).unwrap();
+    fs.set_group_commit(Some(std::time::Duration::from_secs(3600))).unwrap();
+    let mut t = fs.begin().unwrap();
+    t.unlink(ext4fs::ROOT_INO, b"holes").unwrap();
+    fs.commit(t).unwrap();
+    // Enough new directories (an inode and a directory block each) to
+    // exceed half the journal in one transaction.
+    let n = (cap / 2 + 50) * per_block / (per_block + 1) + 50;
+    assert!(n < sb.free_inodes_count as usize, "test image too small");
+    let mut t = fs.begin().unwrap();
+    for k in 0..n {
+        t.mkdir(d, format!("d{k}").as_bytes(), ext4fs::NewInode { mode: 0o755, uid: 0, gid: 0 }).unwrap();
+    }
+    fs.commit(t).unwrap();
+    fs.close().unwrap();
+    let out = Ext4::open(Arc::new(dev.snapshot())).unwrap();
+    let r = out.check().unwrap();
+    assert!(r.is_clean(), "{n} dirs: {:?}", &r.problems[..r.problems.len().min(5)]);
+    assert!(out.resolve_path(b"/holes").is_err());
+}

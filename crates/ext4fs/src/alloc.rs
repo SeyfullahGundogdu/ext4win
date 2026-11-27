@@ -188,6 +188,21 @@ impl Ext4 {
         }
     }
 
+    /// Debug aid: groups whose descriptor free-block count disagrees with
+    /// the bitmap (as currently visible, pending changes included).
+    pub fn debug_accounting(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for g in 0..self.sb.group_count() {
+            let (Ok(d), Ok(bm)) = (self.group_desc(g), self.block_bitmap(g)) else { continue };
+            let n = self.group_block_count(g);
+            let free = (0..n).filter(|&i| bm[(i / 8) as usize] & (1 << (i % 8)) == 0).count() as u32;
+            if free != d.free_blocks {
+                out.push(format!("group {g}: desc {} bitmap {free} flags {:#x}", d.free_blocks, d.flags));
+            }
+        }
+        out
+    }
+
     /// Free block and inode counts as recorded in the superblock.
     pub fn free_counts(&self) -> Result<(u64, u32)> {
         let mut raw = [0u8; 1024];

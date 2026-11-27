@@ -7,11 +7,14 @@ pub struct BlockCache {
     map: HashMap<u64, (Arc<[u8]>, bool)>,
     order: VecDeque<u64>,
     cap: usize,
+    /// Bumped by every `update`/`clear`, i.e. after every write to the
+    /// device and every change of pending (group-commit) state.
+    pub gen: u64,
 }
 
 impl BlockCache {
     pub fn new(cap: usize) -> Self {
-        BlockCache { map: HashMap::new(), order: VecDeque::new(), cap: cap.max(16) }
+        BlockCache { map: HashMap::new(), order: VecDeque::new(), cap: cap.max(16), gen: 0 }
     }
 
     pub fn get(&mut self, n: u64) -> Option<Arc<[u8]>> {
@@ -42,6 +45,7 @@ impl BlockCache {
 
     /// Replace (or drop) a cached block after it was rewritten.
     pub fn update(&mut self, n: u64, b: Option<Arc<[u8]>>) {
+        self.gen += 1;
         match b {
             Some(b) => {
                 if let Some(e) = self.map.get_mut(&n) {
@@ -57,6 +61,7 @@ impl BlockCache {
     }
 
     pub fn clear(&mut self) {
+        self.gen += 1;
         self.map.clear();
         self.order.clear();
     }

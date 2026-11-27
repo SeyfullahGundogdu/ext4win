@@ -274,11 +274,25 @@ impl Ext4 {
 
     /// Read raw bytes at a filesystem byte offset, honoring journal replay.
     fn read_bytes(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        self.read_bytes_disk(offset, buf)?;
-        if self.pending_any.load(std::sync::atomic::Ordering::SeqCst) {
-            self.patch_pending(offset, buf);
+        self.read_bytes_gen(offset, buf).map(|_| ())
+    }
+
+    /// `read_bytes`, returning the cache generation the result is valid
+    /// for. Every device write is followed by a cache update (which bumps
+    /// the generation), so a read that straddled a write (or the end of a
+    /// group flush) is retried: it could otherwise return the old on-disk
+    /// block after the pending copy was already dropped.
+    fn read_bytes_gen(&self, offset: u64, buf: &mut [u8]) -> Result<u64> {
+        loop {
+            let g0 = self.cache.lock().unwrap().gen;
+            self.read_bytes_disk(offset, buf)?;
+            if self.pending_any.load(std::sync::atomic::Ordering::SeqCst) {
+                self.patch_pending(offset, buf);
+            }
+            if self.cache.lock().unwrap().gen == g0 {
+                return Ok(g0);
+            }
         }
-        Ok(())
     }
 
     /// Overlay committed-but-not-yet-durable blocks (group commit).
@@ -352,9 +366,14 @@ impl Ext4 {
             return Ok(b);
         }
         let mut buf = vec![0u8; self.block_size as usize];
-        self.read_bytes(n * self.block_size, &mut buf)?;
+        let g = self.read_bytes_gen(n * self.block_size, &mut buf)?;
         let b: Arc<[u8]> = buf.into();
-        self.cache.lock().unwrap().insert(n, b.clone());
+        let mut cache = self.cache.lock().unwrap();
+        // Unchanged generation: no write happened since the read, so this
+        // is not older than what a writer may have put in the cache.
+        if cache.gen == g {
+            cache.insert(n, b.clone());
+        }
         Ok(b)
     }
 
