@@ -157,6 +157,35 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   differences; afterwards checksums, fsck-lite and ext4-view all clean.
   The same run on a nearly full image hit ENOSPC under concurrency and the
   image stayed fully consistent.
+* **mke2fs feature matrix** (`examples/fsmatrix.rs`): 25 fresh images from
+  Android's mke2fs covering ext2, ext3, ext4 default, 1/2/4 KiB blocks,
+  no metadata_csum (crc16 uninit_bg and no checksums at all), csum_seed,
+  128-byte inodes, no 64bit/flex_bg/extent/dir_index/filetype/
+  sparse_super, sparse_super2, meta_bg, large_dir, inline_data, tiny
+  journal, no journal. Two rw sessions each (tree of files, 3 MiB file in
+  pieces, sparse file, a 2,000-name directory, rename/unlink/truncate after
+  reopening), then fsck-lite, checksums, a byte model and ext4-view: all
+  23 writable combinations clean, synchronous and with group commit
+  (bigalloc and quota are refused for writing, by design).
+* **Group-commit bug fixed (found by the Windows stress on 128 MiB
+  1 KiB-block images):** when a transaction could not join the open group
+  without first writing it (group full, or transaction too big to batch),
+  the group's deferred frees were applied during that write while the
+  transaction still held pre-free copies of the bitmap/descriptor/
+  superblock blocks; writing it afterwards undid the frees (descriptor and
+  bitmap free counts disagreeing in every group, leaked blocks, and file
+  content differences after block reuse). The frees now move into that
+  transaction; `begin()` also writes a nearly full group first, and
+  `commit()` holds the transaction lock until its changes are in the group.
+  Regression test `group_commit_forced_flush_keeps_deferred_frees` (fails
+  without the fix). Reads that straddle a device write are retried and not
+  cached (cache generation counter). Afterwards: smoke test plus 4x2,000
+  random ops on fresh metadata_csum, crc16 (uninit_bg) and ext3 images
+  through Windows, all clean. `EXT4WIN_DEBUG_ACCT=1` reports the first
+  operation after which descriptor and bitmap counts disagree.
+* On ext2/ext3 (block-mapped files) the Windows allocation size is only a
+  hint and ignored (fallocate is EOPNOTSUPP there); creating files with an
+  allocation size used to fail on such filesystems.
 * Performance notes: a cold first read on Windows costs roughly the same
   on the ext4 mount as on NTFS (it is dominated by antivirus scanning of
   newly opened files, measured 24.8 s vs 0.25 s warm for 2,556 files on
