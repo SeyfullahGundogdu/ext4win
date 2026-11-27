@@ -208,7 +208,9 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   of killing the mount process (taskkill /F) 5-9 s into a 4-thread random
   stress on a fresh 256 MiB image. Each time the image is clean read-only
   (journal replayed in memory) and again after a read-write mount replayed
-  it to disk (845, 2,502 and 2,850 files survived).
+  it to disk (845, 2,502 and 2,850 files survived). Same on ext3
+  (block-mapped files, 1 KiB blocks): three rounds, clean before and after
+  recovery (1,591, 4,458 and 5,396 files).
 * Media-size file through Windows on a 1 GiB 4 KiB-block image: a 300 MiB
   copy (hash equal), then a 200-byte in-place write at offset 123,456,789
   and SetLength to 250 MiB; ext4-view reads exactly the expected bytes
