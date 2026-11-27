@@ -225,6 +225,8 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   order or randomly reordered/lost. 21 journaled mke2fs feature
   combinations x 6 seeds x 300 ops: 10,080 crash images, every one opens
   (journal replay) and is clean under fsck-lite and the checksum verifier.
+  The same on the 23 journaled, clean e2fsprogs test images (3 seeds x
+  150 ops x 20 cuts x 2 cache modes each; several hit ENOSPC): all clean.
 * On ext2/ext3 (block-mapped files) the Windows allocation size is only a
   hint and ignored (fallocate is EOPNOTSUPP there); creating files with an
   allocation size used to fail on such filesystems.
