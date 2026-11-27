@@ -204,6 +204,11 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   6 that never filled up match the NTFS shadow exactly; on the others
   (mostly 1-8 MiB) the only differences are operations refused with
   ENOSPC.
+* Crash through the Windows path after the group-commit fix: three rounds
+  of killing the mount process (taskkill /F) 5-9 s into a 4-thread random
+  stress on a fresh 256 MiB image. Each time the image is clean read-only
+  (journal replayed in memory) and again after a read-write mount replayed
+  it to disk (845, 2,502 and 2,850 files survived).
 * On ext2/ext3 (block-mapped files) the Windows allocation size is only a
   hint and ignored (fallocate is EOPNOTSUPP there); creating files with an
   allocation size used to fail on such filesystems.
