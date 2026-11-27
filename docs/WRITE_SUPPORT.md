@@ -209,6 +209,10 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   stress on a fresh 256 MiB image. Each time the image is clean read-only
   (journal replayed in memory) and again after a read-write mount replayed
   it to disk (845, 2,502 and 2,850 files survived).
+* Media-size file through Windows on a 1 GiB 4 KiB-block image: a 300 MiB
+  copy (hash equal), then a 200-byte in-place write at offset 123,456,789
+  and SetLength to 250 MiB; ext4-view reads exactly the expected bytes
+  (crc32c compared against a Python model) and the image verifies clean.
 * On ext2/ext3 (block-mapped files) the Windows allocation size is only a
   hint and ignored (fallocate is EOPNOTSUPP there); creating files with an
   allocation size used to fail on such filesystems.
