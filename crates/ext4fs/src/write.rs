@@ -54,6 +54,16 @@ fn now_secs() -> u32 {
         .unwrap_or(0)
 }
 
+/// Options for `Ext4::open_rw_with`.
+#[derive(Debug, Clone, Default)]
+pub struct RwOptions {
+    /// Allow writing a filesystem without a journal (ext2, or ext4 made
+    /// without one). Like Linux, metadata is then written in place: a crash
+    /// can leave inconsistencies for e2fsck, and the state's "clean" flag is
+    /// cleared while mounted so e2fsck checks it after a crash.
+    pub allow_no_journal: bool,
+}
+
 /// Changes committed to memory but not yet to disk (group commit).
 #[derive(Default)]
 pub struct GroupState {
@@ -165,11 +175,28 @@ impl Ext4 {
     /// Open read-write. Refuses filesystems we cannot keep consistent, and
     /// replays a dirty journal to disk first, like Linux does on mount.
     pub fn open_rw(dev: Arc<dyn BlockDeviceMut>) -> Result<Ext4> {
+        Self::open_rw_with(dev, &RwOptions::default())
+    }
+
+    pub fn open_rw_with(dev: Arc<dyn BlockDeviceMut>, opts: &RwOptions) -> Result<Ext4> {
         let rdev: Arc<dyn BlockDevice> = dev.clone();
         let mut fs = Ext4::open_with(rdev, &OpenOptions { replay_journal: false, ..Default::default() })?;
         fs.journal = JournalReport::default();
+        let journaled = fs.sb.has_compat(COMPAT_HAS_JOURNAL) && fs.sb.journal_inum != 0;
+        if !journaled && !opts.allow_no_journal {
+            return Err(Error::Unsupported(
+                "cannot open read-write: filesystem has no (internal) journal, so writes would not be crash-safe".into(),
+            ));
+        }
+        if !journaled && fs.sb.has_incompat(INCOMPAT_RECOVER) {
+            return Err(Error::Unsupported("needs_recovery set without a journal; run e2fsck".into()));
+        }
         fs.check_writable()?;
         fs.wdev = Some(dev);
+        if !journaled {
+            fs.unjournaled = true;
+            return fs.finish_rw_open(false);
+        }
 
         let mut info = JournalInfo::load(&fs)?.ok_or_else(|| Error::Corrupt("journal superblock missing".into()))?;
         let mut next_seq = info.sequence;
@@ -181,7 +208,12 @@ impl Ext4 {
             return corrupt("journal still not empty after recovery");
         }
         *fs.jw.lock().unwrap() = Some(JournalWriter::new(info, next_seq)?);
+        fs.finish_rw_open(true)
+    }
 
+    /// Counters and "in use" flags, as ext4_setup_super() does.
+    fn finish_rw_open(mut self, journaled: bool) -> Result<Ext4> {
+        let fs = &mut self;
         // Like the kernel at mount: superblock free counters are only kept
         // lazily, so recompute them from the group descriptors.
         let (mut free_blocks, mut free_inodes) = (0u64, 0u64);
@@ -205,11 +237,13 @@ impl Ext4 {
             let mnt = le16(raw, 0x34).wrapping_add(1);
             raw[0x34..0x36].copy_from_slice(&mnt.to_le_bytes());
             raw[0x2C..0x30].copy_from_slice(&now_secs().to_le_bytes());
-            let inc = le32(raw, 0x60) | INCOMPAT_RECOVER;
-            raw[0x60..0x64].copy_from_slice(&inc.to_le_bytes());
+            if journaled {
+                let inc = le32(raw, 0x60) | INCOMPAT_RECOVER;
+                raw[0x60..0x64].copy_from_slice(&inc.to_le_bytes());
+            }
         })?;
         fs.sb = sb;
-        Ok(fs)
+        Ok(self)
     }
 
     pub fn is_writable(&self) -> bool {
@@ -219,9 +253,6 @@ impl Ext4 {
     fn check_writable(&self) -> Result<()> {
         let sb = &self.sb;
         let no = |m: String| Err(Error::Unsupported(format!("cannot open read-write: {m}")));
-        if !sb.has_compat(COMPAT_HAS_JOURNAL) || sb.journal_inum == 0 {
-            return no("filesystem has no (internal) journal, so writes would not be crash-safe".into());
-        }
         if sb.state & STATE_ERROR != 0 {
             return no("filesystem is marked as having errors; run e2fsck first".into());
         }
@@ -310,7 +341,7 @@ impl Ext4 {
 
     pub fn begin(&self) -> Result<Transaction<'_>> {
         self.wdev()?;
-        if self.jw.lock().unwrap().is_none() {
+        if self.failed.load(Ordering::SeqCst) || (!self.unjournaled && self.jw.lock().unwrap().is_none()) {
             return Err(Error::Unsupported("an earlier write failed; filesystem left for recovery".into()));
         }
         let lock = self.txn_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -319,6 +350,9 @@ impl Ext4 {
 
     /// Largest number of blocks one transaction may change.
     pub fn transaction_capacity(&self) -> usize {
+        if self.unjournaled {
+            return usize::MAX / 8;
+        }
         self.jw.lock().unwrap().as_ref().map_or(0, |j| j.capacity())
     }
 
@@ -445,6 +479,9 @@ impl Ext4 {
         let mut txn = txn;
         // Deferred frees become bitmap/counter changes inside this commit.
         txn.apply_pending_frees()?;
+        if self.unjournaled {
+            return self.commit_unjournaled(txn);
+        }
         let dev = self.wdev()?.clone();
         let mut guard = self.jw.lock().unwrap();
         let Some(jw) = guard.as_mut() else {
@@ -514,6 +551,41 @@ impl Ext4 {
         }
     }
 
+    /// ext2-style commit: data, then metadata in place, with barriers. Not
+    /// atomic: a crash in between needs e2fsck (the state flag says so).
+    fn commit_unjournaled(&self, txn: Transaction<'_>) -> Result<()> {
+        let dev = self.wdev()?.clone();
+        let bs = self.block_size;
+        let r: Result<()> = (|| {
+            for (&b, d) in &txn.data {
+                dev.write_all_at(b * bs, d)?;
+            }
+            dev.flush()?;
+            for (&b, d) in &txn.blocks {
+                dev.write_all_at(b * bs, d)?;
+            }
+            dev.flush()?;
+            Ok(())
+        })();
+        let mut cache = self.cache.lock().unwrap();
+        for &b in txn.data.keys() {
+            cache.update(b, None);
+        }
+        match r {
+            Ok(()) => {
+                for (&b, d) in &txn.blocks {
+                    cache.update(b, Some(d.clone().into()));
+                }
+                Ok(())
+            }
+            Err(e) => {
+                cache.clear();
+                self.failed.store(true, Ordering::SeqCst);
+                Err(e)
+            }
+        }
+    }
+
     /// Replay a dirty journal onto the disk. Returns the next sequence number.
     fn recover_to_disk(&mut self) -> Result<u32> {
         let dev = self.wdev()?.clone();
@@ -573,10 +645,10 @@ impl Ext4 {
         if self.wdev.is_none() || self.closed.load(Ordering::SeqCst) {
             return Ok(());
         }
-        if self.jw.lock().unwrap().is_some() {
+        if self.unjournaled || self.jw.lock().unwrap().is_some() {
             self.sync()?;
         }
-        if self.jw.lock().unwrap().is_none() {
+        if self.failed.load(Ordering::SeqCst) || (!self.unjournaled && self.jw.lock().unwrap().is_none()) {
             self.closed.store(true, Ordering::SeqCst);
             return Err(Error::Unsupported(
                 "a write failed earlier; the filesystem was left marked for recovery".into(),

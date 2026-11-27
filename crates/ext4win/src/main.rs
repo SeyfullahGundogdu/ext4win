@@ -35,6 +35,8 @@ OPTIONS:
                    journal commit interval); FlushFileBuffers forces it
   --sync           with --rw: make every operation durable before it returns
   --allow-disk-rw  required to use --rw on a physical disk (experimental!)
+  --allow-no-journal  with --rw: also write filesystems without a journal
+                   (ext2 style: not crash-safe, e2fsck needed after a crash)
   --no-journal     do not replay a dirty journal (see the on-disk state as is)
   --follow-symlinks  show symlinks as the files/folders they point to instead of
                      as Windows symbolic links (the default)
@@ -54,12 +56,13 @@ struct Args {
     stop_file: Option<String>,
     sync_writes: bool,
     allow_disk_rw: bool,
+    allow_no_journal: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
     let cmd = it.next().ok_or_else(|| USAGE.to_string())?;
-    let mut a = Args { cmd, pos: Vec::new(), partition: None, no_journal: false, verbose: false, all: false, follow_symlinks: false, rw: false, stop_file: None, sync_writes: false, allow_disk_rw: false };
+    let mut a = Args { cmd, pos: Vec::new(), partition: None, no_journal: false, verbose: false, all: false, follow_symlinks: false, rw: false, stop_file: None, sync_writes: false, allow_disk_rw: false, allow_no_journal: false };
     while let Some(s) = it.next() {
         match s.as_str() {
             "--partition" | "-p" => {
@@ -73,6 +76,7 @@ fn parse_args() -> Result<Args, String> {
             "--rw" => a.rw = true,
             "--sync" => a.sync_writes = true,
             "--allow-disk-rw" => a.allow_disk_rw = true,
+            "--allow-no-journal" => a.allow_no_journal = true,
             "--stop-file" => a.stop_file = Some(it.next().ok_or("--stop-file needs a path")?),
             "-h" | "--help" => return Err(USAGE.to_string()),
             _ if s.starts_with("--") => return Err(format!("unknown option {s}\n\n{USAGE}")),
@@ -95,7 +99,8 @@ fn open_fs(a: &Args, spec: &str) -> Result<(Ext4, String), String> {
         }
         let t = disk::open_source_rw(spec, a.partition)?;
         let w = t.wdev.ok_or("device could not be opened for writing")?;
-        let fs = Ext4::open_rw(w).map_err(|e| format!("{}: {e}", t.description))?;
+        let opts = ext4fs::RwOptions { allow_no_journal: a.allow_no_journal };
+        let fs = Ext4::open_rw_with(w, &opts).map_err(|e| format!("{}: {e}", t.description))?;
         if !a.sync_writes {
             // Like ext4's default commit interval (5 s), but shorter: at most
             // ~1 s of recent changes can be lost in a crash; the filesystem

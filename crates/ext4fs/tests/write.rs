@@ -602,3 +602,31 @@ fn writes_through_partition_and_4k_sector_stack() {
     let view = ext4_view::Ext4::load(Box::new(out)).unwrap();
     assert_eq!(view.read("/viadisk/f49").unwrap(), data[49]);
 }
+
+#[test]
+fn unjournaled_ext2_writes_when_allowed() {
+    let img = load_image("test_disk_ext2");
+    let dev = Arc::new(MemDevice::new(img));
+    assert!(Ext4::open_rw(dev.clone()).is_err(), "must refuse by default");
+    let opts = ext4fs::RwOptions { allow_no_journal: true };
+    let fs = Ext4::open_rw_with(dev.clone(), &opts).unwrap();
+    // While mounted the state is "not clean" (e2fsck would check it).
+    assert_eq!(Ext4::open(Arc::new(dev.snapshot())).unwrap().superblock().state & 1, 0);
+    let big = fs.resolve_path(b"/big_file").unwrap();
+    let mut t = fs.begin().unwrap();
+    t.write_file(big, 5_000_000, b"ext2 write").unwrap();
+    let f = t.create(ext4fs::ROOT_INO, b"new_on_ext2", ni()).unwrap();
+    t.write_file(f, 0, &vec![3u8; 70_000]).unwrap();
+    t.unlink(ext4fs::ROOT_INO, b"holes").unwrap();
+    fs.commit(t).unwrap();
+    fs.close().unwrap();
+    drop(fs);
+    let out = dev.snapshot();
+    let fs = Ext4::open(Arc::new(out.clone())).unwrap();
+    assert_eq!(fs.superblock().state & 1, 1, "clean again after close");
+    assert!(fs.check().unwrap().is_clean());
+    let view = ext4_view::Ext4::load(Box::new(out)).unwrap();
+    assert_eq!(view.read("/new_on_ext2").unwrap(), vec![3u8; 70_000]);
+    let b = view.read("/big_file").unwrap();
+    assert_eq!(&b[5_000_000..5_000_010], b"ext2 write");
+}

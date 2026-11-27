@@ -89,9 +89,10 @@ fn view_contents(img: &[u8], paths: &BTreeMap<String, Vec<u8>>) -> Result<usize,
     Ok(diffs)
 }
 
-fn rw_workload(img: Vec<u8>) -> Result<String, String> {
+fn rw_workload(img: Vec<u8>, view_ok_before: bool) -> Result<String, String> {
     let dev = Arc::new(MemDevice::new(img));
-    let fs = Ext4::open_rw(dev.clone()).map_err(|e| format!("open_rw refused: {e}"))?;
+    let opts = ext4fs::RwOptions { allow_no_journal: true };
+    let fs = Ext4::open_rw_with(dev.clone(), &opts).map_err(|e| format!("open_rw refused: {e}"))?;
     let ni = NewInode { mode: 0o644, uid: 0, gid: 0 };
     let nd = NewInode { mode: 0o755, uid: 0, gid: 0 };
     let r = (|| -> ext4fs::Result<()> {
@@ -110,8 +111,11 @@ fn rw_workload(img: Vec<u8>) -> Result<String, String> {
         fs.commit(t)?;
         Ok(())
     })();
+    let enospc = matches!(r, Err(ext4fs::Error::NoSpace));
     if let Err(e) = r {
-        return Err(format!("write workload failed: {e}"));
+        if !enospc {
+            return Err(format!("write workload failed: {e}"));
+        }
     }
     fs.close().map_err(|e| format!("close: {e}"))?;
     drop(fs);
@@ -121,7 +125,14 @@ fn rw_workload(img: Vec<u8>) -> Result<String, String> {
     if !c.is_clean() {
         return Err(format!("NOT CLEAN after writes: {:?}", &c.problems[..c.problems.len().min(3)]));
     }
-    let view = ext4_view::Ext4::load(Box::new(out)).map_err(|e| format!("ext4-view cannot load after writes: {e}"))?;
+    if enospc {
+        return Ok("ok (ran out of space; aborted cleanly)".into());
+    }
+    let view = match ext4_view::Ext4::load(Box::new(out)) {
+        Ok(v) => v,
+        Err(e) if !view_ok_before => return Ok(format!("ok (writes clean; ext4-view n/a: {})", e.to_string().chars().take(50).collect::<String>())),
+        Err(e) => return Err(format!("ext4-view cannot load after writes: {e}")),
+    };
     let got = match view.read("/corpus-moved") {
         Ok(g) => g,
         // ext4-view refuses metadata_csum inodes smaller than 132 bytes
@@ -180,7 +191,7 @@ fn run(path: &std::path::Path) -> Outcome {
     } else if img.len() > 256 << 20 {
         "skipped (large)".into()
     } else {
-        match rw_workload(img) {
+        match rw_workload(img, o.view == "loads") {
             Ok(s) => s,
             Err(e) => e,
         }

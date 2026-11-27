@@ -39,7 +39,7 @@ use error::corrupt;
 pub use inode::{FileType, Inode, Timestamp, ROOT_INO};
 pub use superblock::Superblock;
 pub use verify::VerifyReport;
-pub use write::Transaction;
+pub use write::{RwOptions, Transaction};
 pub use alloc::GroupDesc;
 pub use file::Ext;
 pub use ns::{NewInode, SetAttr};
@@ -133,6 +133,10 @@ pub struct Ext4 {
     pub(crate) flushing: Mutex<write::GroupState>,
     pub(crate) pending_any: std::sync::atomic::AtomicBool,
     pub(crate) group_cfg: Mutex<Option<std::time::Duration>>,
+    /// Read-write without a journal (ext2-style, not crash-safe).
+    pub(crate) unjournaled: bool,
+    /// A write failed (unjournaled mode): stop writing, leave fsck-needed.
+    pub(crate) failed: std::sync::atomic::AtomicBool,
 }
 
 impl Ext4 {
@@ -177,6 +181,8 @@ impl Ext4 {
             flushing: Mutex::new(write::GroupState::default()),
             pending_any: std::sync::atomic::AtomicBool::new(false),
             group_cfg: Mutex::new(None),
+            unjournaled: false,
+            failed: std::sync::atomic::AtomicBool::new(false),
         };
         fs.load_group_descriptors()?;
 
