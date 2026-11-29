@@ -6,15 +6,33 @@ Written in Rust.
 
 It is a user-mode filesystem on top of [WinFsp](https://winfsp.dev) (the
 Windows equivalent of FUSE), so it needs no unsigned kernel driver and no
-test-signing mode. The volume is mounted **read-only**, and the device is only
-ever opened for reading.
+test-signing mode. By default the volume is mounted **read-only** and the device
+is only ever opened for reading; writing must be asked for explicitly.
+
+> [!WARNING]
+> **Use with real disks and partitions at your own risk.** Read-only mounting
+> has been tried on a real Linux ext4 partition (a 2 TB disk); writing has
+> been tested only on disk *image files* (generated with mkfs/mke2fs or taken
+> from public test suites), never on a real drive. Read-only mounts do not
+> write, but the read-write mode (`--rw`) is **experimental**: a bug can
+> corrupt the filesystem and lose data, and Windows programs, antivirus
+> scanners or indexers may write to a mounted volume without you noticing.
+>
+> * Prefer working on an image file (`dd`/`dd for Windows` copy of the drive)
+>   rather than the drive itself.
+> * Before using `--rw` on a physical disk (which additionally needs
+>   `--allow-disk-rw`), have a **verified backup** of everything on it.
+> * Never mount a partition that Linux (or another tool) is using at the same
+>   time, e.g. in a dual-boot setup with Windows Fast Startup / hibernation.
+> * After writing, check the filesystem on Linux with `e2fsck -f` before
+>   trusting it.
 
 ## Layout
 
 | crate | what |
 |---|---|
-| `crates/ext4fs` | Pure-Rust, platform-independent ext2/3/4 reader (no dependencies). |
-| `crates/ext4win` | Windows CLI + WinFsp glue (hand-written FFI; the WinFsp DLL is loaded at runtime, so building needs no WinFsp SDK or clang). |
+| `crates/ext4fs` | Pure-Rust, platform-independent ext2/3/4 reader and journaled writer (no dependencies). |
+| `crates/ext4win` | Windows CLI + WinFsp glue (FFI; the WinFsp DLL is loaded at runtime, so building needs no WinFsp SDK or clang). |
 
 ## Requirements
 
@@ -101,3 +119,50 @@ journal replay). A differential test walks every image with the independent
 [`ext4-view`](https://crates.io/crates/ext4-view) crate and checks that both
 readers see exactly the same tree, metadata and file bytes. The images come
 from the ext4-view-rs project; see `crates/ext4fs/tests/data/NOTICE.md`.
+
+## License
+
+Copyright (C) 2026 the ext4win authors.
+
+ext4win is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. It is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+A PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the full text.
+
+The test images in `crates/ext4fs/tests/data/` come from ext4-view-rs and keep
+their own license (MIT OR Apache-2.0); see the `NOTICE.md` there.
+
+## References
+
+Projects used, read or checked during development:
+
+* **[ext4-view-rs](https://github.com/nicholasbishop/ext4-view-rs)**
+  ([crate](https://crates.io/crates/ext4-view)), Nicholas Bishop, MIT OR
+  Apache-2.0: the independent reader every image is compared against, and the
+  source of the committed test images (`test_data/`, see
+  `crates/ext4fs/tests/data/NOTICE.md`).
+* **[e2fsprogs](https://git.kernel.org/pub/scm/fs/ext2/e2fsprogs.git)**
+  (Theodore Ts'o and contributors): the `tests/*/image.gz` corpus (219
+  images) used for read, write, Windows and crash testing; `e2fsck` 1.47.3,
+  built from the [kernel.org release](https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/),
+  as the final checker of written images (see `scripts/e2fsck/`).
+* **[WinFsp](https://github.com/winfsp/winfsp)** ([winfsp.dev](https://winfsp.dev)),
+  Bill Zissimopoulos: the user-mode filesystem layer; its `winfsp.h`,
+  `fsctl.h`, `fsop.c` and memfs sample define the FFI used here.
+* **[Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools)**
+  `mke2fs`: generated the fresh test images for each feature combination.
+* **[MSYS2](https://www.msys2.org)**: toolchain used to build e2fsck on Windows.
+* Rust crates: [`windows-sys`](https://crates.io/crates/windows-sys) (Win32
+  bindings), [`ruzstd`](https://crates.io/crates/ruzstd) (zstd decoding of
+  test images).
+
+Format and behaviour references (the code comments name the kernel functions
+whose behaviour is followed):
+
+* Linux kernel [`fs/ext4`](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ext4)
+  and [`fs/jbd2`](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/jbd2).
+* [ext4 data structures and algorithms](https://docs.kernel.org/filesystems/ext4/)
+  (kernel documentation) and the
+  [ext4 Disk Layout](https://ext4.wiki.kernel.org/index.php/Ext4_Disk_Layout) wiki page.

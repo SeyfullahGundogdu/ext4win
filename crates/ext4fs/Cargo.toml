@@ -1,6 +1,6 @@
 [package]
 name = "ext4fs"
-description = "Pure-Rust, platform-independent read-only ext2/ext3/ext4 reader"
+description = "Pure-Rust, platform-independent ext2/ext3/ext4 reader and journaled writer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
