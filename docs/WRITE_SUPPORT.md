@@ -48,9 +48,9 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
   find either the old or the new state, consistent before and after
   recovery. `ext4-view` replays our journals and agrees. Read-write opens are
   refused with pending orphans (orphan file or `s_last_orphan`).
-  Known limitations: one transaction at a time with 4 flushes per commit
-  (slow, but simple and safe); transactions cannot exceed the journal's
-  free log space.
+  Known limitations: one transaction at a time, and a single transaction
+  cannot exceed the journal's free log space. Each durable commit costs 4
+  flushes; group commit (below) batches many transactions into one.
 * **Phase 3 (allocators): done.** Group descriptors, lazy bitmap init
   matching `ext4_init_block_bitmap`, contiguous-first block allocation with
   root reserve, Orlov-lite inode allocation (directories spread, files near
