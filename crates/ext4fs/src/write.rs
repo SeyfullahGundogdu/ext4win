@@ -234,6 +234,11 @@ impl Ext4 {
         if info.start != 0 {
             next_seq = fs.recover_to_disk()?;
             info = JournalInfo::load(&fs)?.ok_or_else(|| Error::Corrupt("journal superblock missing".into()))?;
+            // The replayed state is what counts: it may add orphans (orphan
+            // file entries or s_last_orphan) that Linux would process at
+            // mount and we cannot, so check again. The replay itself stays
+            // on disk, as after a Linux mount; the filesystem is consistent.
+            fs.check_writable()?;
         }
         if info.start != 0 {
             return corrupt("journal still not empty after recovery");

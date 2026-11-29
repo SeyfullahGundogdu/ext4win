@@ -113,6 +113,11 @@ fn main() {
                 let dev = run(&img, seed, ops, at);
                 let mut r2 = Rng(at as u64 * 31 + mode + 1);
                 let out = dev.power_loss(|_| mode == 0 || r2.below(2) == 0);
+                // OUT_DIR: keep every crash image (e.g. for e2fsck).
+                if let Some(d) = std::env::var_os("OUT_DIR") {
+                    let p = std::path::Path::new(&d).join(format!("s{seed}_c{at}_m{mode}.img"));
+                    std::fs::write(p, &out).unwrap();
+                }
                 images += 1;
                 let verdict = match Ext4::open(Arc::new(out)) {
                     Ok(fs) => {

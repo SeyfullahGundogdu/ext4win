@@ -730,3 +730,45 @@ fn lifetime_writes_are_counted_in_the_superblock() {
     assert!(after >= before + 1024 && after < before + 1024 + 512, "{before} -> {after}");
     assert!(Ext4::open(Arc::new(dev.snapshot())).unwrap().verify_checksums().unwrap().failures.is_empty());
 }
+
+#[test]
+fn orphans_that_only_appear_after_journal_replay_refuse_rw() {
+    // A committed but not yet checkpointed transaction sets s_last_orphan.
+    // The on-disk superblock says "no orphans"; only after replay are there
+    // pending deletions, which Linux would process at mount and we cannot.
+    // open_rw must look at the replayed state (as e2fsck does).
+    let img = load_image("test_disk1");
+    let run = |crash_at: usize| {
+        let dev = Arc::new(CrashDevice::new(img.clone(), crash_at));
+        if let Ok(fs) = Ext4::open_rw(dev.clone()) {
+            let _ = (|| -> ext4fs::Result<()> {
+                let mut t = fs.begin()?;
+                let ino = fs.resolve_path(b"/small_file")?;
+                let sb = t.block_mut(1024 / fs.block_size())?; // superblock block
+                let off = (1024 % fs.block_size()) as usize;
+                sb[off + 0xE8..off + 0xEC].copy_from_slice(&ino.to_le_bytes());
+                fs.commit(t)
+            })();
+            std::mem::forget(fs); // power cut: no clean unmount
+        }
+        dev
+    };
+    let last_orphan = |img: &[u8]| u32::from_le_bytes(img[1024 + 0xE8..1024 + 0xEC].try_into().unwrap());
+    let w = run(usize::MAX).write_count();
+    let mut tested = 0;
+    for n in 0..=w {
+        let out = run(n).power_loss(|_| true);
+        if last_orphan(&out) != 0 {
+            continue; // already checkpointed: the plain pre-replay check applies
+        }
+        // open_rw replays the journal to disk before deciding, so the device
+        // afterwards shows whether the replayed state has the orphan.
+        let dev = Arc::new(MemDevice::new(out));
+        let r = Ext4::open_rw(dev.clone());
+        if last_orphan(&dev.snapshot()) != 0 {
+            tested += 1;
+            assert!(r.is_err(), "crash {n}: rw open accepted pending orphans hidden in the journal");
+        }
+    }
+    assert!(tested > 0, "no crash point left the orphan only in the journal");
+}

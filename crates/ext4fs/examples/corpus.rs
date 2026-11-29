@@ -89,7 +89,7 @@ fn view_contents(img: &[u8], paths: &BTreeMap<String, Vec<u8>>) -> Result<usize,
     Ok(diffs)
 }
 
-fn rw_workload(img: Vec<u8>, view_ok_before: bool) -> Result<String, String> {
+fn rw_workload(img: Vec<u8>, view_ok_before: bool, name: &std::ffi::OsStr) -> Result<String, String> {
     let dev = Arc::new(MemDevice::new(img));
     let opts = ext4fs::RwOptions { allow_no_journal: true };
     let fs = Ext4::open_rw_with(dev.clone(), &opts).map_err(|e| format!("open_rw refused: {e}"))?;
@@ -123,6 +123,10 @@ fn rw_workload(img: Vec<u8>, view_ok_before: bool) -> Result<String, String> {
     fs.close().map_err(|e| format!("close: {e}"))?;
     drop(fs);
     let out = dev.snapshot();
+    // OUT_DIR: keep the written image (e.g. for e2fsck).
+    if let Some(d) = std::env::var_os("OUT_DIR") {
+        let _ = std::fs::write(std::path::Path::new(&d).join(name), &out);
+    }
     let fs = Ext4::open(Arc::new(out.clone())).map_err(|e| format!("reopen: {e}"))?;
     let c = fs.check().map_err(|e| format!("check: {e}"))?;
     if !c.is_clean() {
@@ -194,7 +198,7 @@ fn run(path: &std::path::Path) -> Outcome {
     } else if img.len() > 256 << 20 {
         "skipped (large)".into()
     } else {
-        match rw_workload(img, o.view == "loads") {
+        match rw_workload(img, o.view == "loads", path.file_name().unwrap()) {
             Ok(s) => s,
             Err(e) => e,
         }

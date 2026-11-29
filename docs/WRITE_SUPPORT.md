@@ -241,6 +241,22 @@ Writing ext4 is where a bug stops being "can't read a file" and becomes
 * Persistence: after 4 x 3,000 random Windows ops, unmount and a
   read-only remount (fresh process, nothing cached) show a tree identical
   to the NTFS shadow (2,237 entries, all file contents equal).
+* **Real e2fsck (1.47.3, built from source, see scripts/e2fsck):** all
+  written images checked with `e2fsck -fn`. Clean: the 23 writable mke2fs
+  combinations after the library workload (synchronous and group commit),
+  the same 23 after the Windows smoke test plus random stress, and 288
+  crash images (6 combinations x 48 power cuts; journal replayed by e2fsck
+  itself, then checked). On the e2fsprogs corpus, 33 of the 74 originals
+  already have e2fsck findings; comparing finding kinds before and after the
+  write workload found one bug: **rw open checked for pending orphans
+  before replaying the journal**, so orphans that only exist in the
+  journal (f_clear_orphan_file) were missed and orphan_present was then
+  cleared at unmount, losing them. The check now also runs on the replayed
+  state (regression test `orphans_that_only_appear_after_journal_replay_refuse_rw`).
+  The only remaining new finding kind is on f_uninit_disable, which ships
+  with a stale bg_itable_unused but no gdt_csum/metadata_csum: like the
+  kernel we ignore that field there, and e2fsck then also flags the new
+  inodes as lying in the "unused" area (it already flags the image itself).
 * On ext2/ext3 (block-mapped files) the Windows allocation size is only a
   hint and ignored (fallocate is EOPNOTSUPP there); creating files with an
   allocation size used to fail on such filesystems.

@@ -155,6 +155,11 @@ fn run(path: &str) -> String {
     fs.close().unwrap();
     drop(fs);
     let out = dev.snapshot();
+    // OUT_DIR: keep the written image (e.g. for e2fsck).
+    if let Some(d) = std::env::var_os("OUT_DIR") {
+        let name = std::path::Path::new(path).file_name().unwrap();
+        std::fs::write(std::path::Path::new(&d).join(name), &out).unwrap();
+    }
     let fs = Ext4::open(Arc::new(out.clone())).unwrap();
     let c = fs.check().unwrap();
     let v = fs.verify_checksums().unwrap();
