@@ -219,10 +219,12 @@ fn cmd_mount_foreground(a: &Args) -> Result<(), String> {
     if mounts.is_empty() {
         return Err("nothing mounted".into());
     }
+    play(CONNECT);
     println!("press Ctrl+C to unmount");
     wait_for_ctrl_c(a.stop_file.as_deref());
     println!("unmounting...");
     drop(mounts);
+    play(DISCONNECT);
     Ok(())
 }
 
@@ -393,10 +395,34 @@ fn not_running() -> String {
         .into()
 }
 
-/// Run `req` in the service; None when the service is not running.
-fn via_service(req: &[String]) -> Option<ExitCode> {
+/// The Windows sounds for plugging a device in and pulling it out.
+const CONNECT: &str = "DeviceConnect";
+const DISCONNECT: &str = "DeviceDisconnect";
+
+/// Play a Windows sound event (as set in Control Panel > Sound > Sounds),
+/// unless output goes to a script rather than a terminal. Waits for it to
+/// finish, since the process exits right after. The service cannot play
+/// sounds itself: it has no access to the user's desktop session.
+fn play(event: &str) {
+    use std::io::IsTerminal;
+    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_NODEFAULT, SND_SYNC, SND_SYSTEM};
+    if !std::io::stderr().is_terminal() {
+        return;
+    }
+    let name = winfsp::wide_z(event);
+    unsafe { PlaySoundW(name.as_ptr(), std::ptr::null_mut(), SND_ALIAS | SND_NODEFAULT | SND_SYNC | SND_SYSTEM) };
+}
+
+/// Run `req` in the service, playing `sound` if it succeeds; None when the
+/// service is not running.
+fn via_service(req: &[String], sound: Option<&str>) -> Option<ExitCode> {
     match service::request(req)? {
-        Ok(code) => Some(ExitCode::from(code)),
+        Ok(code) => {
+            if code == 0 {
+                sound.map(play);
+            }
+            Some(ExitCode::from(code))
+        }
         Err(e) => {
             eprintln!("error: {e}");
             Some(ExitCode::FAILURE)
@@ -424,14 +450,14 @@ fn main() -> ExitCode {
         }
     };
     let r = match a.cmd.as_str() {
-        "list" => match via_service(&["list".to_string()]) {
+        "list" => match via_service(&["list".to_string()], None) {
             Some(code) => return code,
             None => cmd_list(&mut Term, None),
         },
         "mount" if a.foreground || a.stop_file.is_some() => cmd_mount_foreground(&a),
         "mount" => match a.to_request() {
             Err(e) => Err(e),
-            Ok(req) => match via_service(&req) {
+            Ok(req) => match via_service(&req, Some(CONNECT)) {
                 Some(code) => return code,
                 None => cmd_mount_foreground(&a),
             },
@@ -444,14 +470,14 @@ fn main() -> ExitCode {
                 } else {
                     std::path::absolute(t).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| t.clone())
                 };
-                match via_service(&["umount".to_string(), t]) {
+                match via_service(&["umount".to_string(), t], Some(DISCONNECT)) {
                     Some(code) => return code,
                     None => Err(not_running()),
                 }
             }
             _ => unreachable!("clap requires exactly one target"),
         },
-        "mounts" => match via_service(&["mounts".to_string()]) {
+        "mounts" => match via_service(&["mounts".to_string()], None) {
             Some(code) => return code,
             None => Err(not_running()),
         },

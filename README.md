@@ -61,6 +61,9 @@ ext4win cat  disk1p2 /etc/os-release  # read a file without mounting
 ext4win help mount                    # every option, with examples
 ```
 
+`mount` and `umount` play the Windows device connect/disconnect sounds (the
+ones set in Control Panel > Sound), only when run from a terminal.
+
 `list` prints a table of source, type, size, label and UUID; when the service
 runs it, a MOUNTED column also shows where each one is mounted.
 
