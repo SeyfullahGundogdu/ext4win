@@ -391,7 +391,11 @@ impl Ext4 {
         let index = u64::from((ino - 1) % ipg);
         let table = *self.inode_tables.get(group).ok_or(Error::InvalidInode(ino))?;
         let isz = u64::from(self.sb.inode_size);
-        let byte = table * self.block_size + index * isz;
+        // A corrupt descriptor can point the table anywhere.
+        let byte = table
+            .checked_mul(self.block_size)
+            .and_then(|b| b.checked_add(index * isz))
+            .ok_or(Error::InvalidInode(ino))?;
         let blk = self.block(byte / self.block_size)?;
         let off = (byte % self.block_size) as usize;
         let raw = blk[off..off + isz as usize].to_vec();
