@@ -45,12 +45,12 @@ fn mapped_network_letters() -> u32 {
     mask
 }
 
-fn free_drive_letter() -> Option<char> {
+pub fn free_drive_letter() -> Option<char> {
     let used = unsafe { GetLogicalDrives() } | mapped_network_letters();
     ('D'..='Z').rev().find(|&c| used & (1 << (c as u32 - 'A' as u32)) == 0)
 }
 
-fn is_drive_letter(s: &str) -> Option<char> {
+pub fn is_drive_letter(s: &str) -> Option<char> {
     let b = s.as_bytes();
     match b {
         [c] | [c, b':'] if c.is_ascii_alphabetic() => Some((*c as char).to_ascii_uppercase()),
@@ -122,7 +122,12 @@ pub fn mount(vol: Volume, mount_point: Option<&str>) -> Result<Mounted, String> 
         }
     }
     if last != STATUS_SUCCESS {
-        return Err(format!("could not mount at {}: NTSTATUS {last:#010x}", candidates.last().unwrap()));
+        let at = candidates.last().unwrap();
+        // STATUS_OBJECT_NAME_COLLISION: the drive letter or folder is taken.
+        if last as u32 == 0xC000_0035 {
+            return Err(format!("could not mount at {at}: it is already in use (pick another drive letter)"));
+        }
+        return Err(format!("could not mount at {at}: NTSTATUS {last:#010x}"));
     }
     let st = unsafe { (api.FspFileSystemStartDispatcher)(fs, 0) };
     if st != STATUS_SUCCESS {

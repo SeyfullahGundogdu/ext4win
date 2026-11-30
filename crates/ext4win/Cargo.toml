@@ -10,6 +10,8 @@ name = "ext4win"
 path = "src/main.rs"
 
 [dependencies]
+clap = { version = "4.6.10", features = ["derive", "wrap_help"] }
+clap_complete = "4.6.12"
 ext4fs = { path = "../ext4fs" }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
@@ -19,5 +21,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Console",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
     "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
 ] }

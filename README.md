@@ -38,8 +38,10 @@ is only ever opened for reading; writing must be asked for explicitly.
 
 * WinFsp 2.x: `winget install WinFsp.WinFsp`
 * Rust (MSVC toolchain) to build: `cargo build --release`
-* To read physical disks you must run from an **Administrator** terminal.
-  Image files work without admin rights.
+* Physical disks need either the ext4win service (below) or an elevated
+  terminal (on Windows 11: enable `sudo` under Settings > System > For
+  developers, then prefix commands with `sudo`). Image files work without
+  admin rights.
 
 ## Usage
 
@@ -47,6 +49,8 @@ is only ever opened for reading; writing must be asked for explicitly.
 ext4win list                          # find ext partitions (reads only partition tables + superblocks)
 ext4win mount disk1p2                 # mount disk 1, partition 2 at a free drive letter
 ext4win mount disk1p2 L:              # ...at L:
+ext4win mount label:home H:           # by filesystem label (disk numbers can change)
+ext4win mount uuid:1a2b3c4d           # by UUID, or any unique prefix of 4+ characters
 ext4win mount --all                   # every ext partition found
 ext4win mount D:\images\rootfs.img    # an image file
 ext4win mount D:\images\test.img T: --rw   # read-write (experimental, see below)
@@ -54,9 +58,50 @@ ext4win verify D:\images\test.img     # checksums + consistency check
 ext4win info disk1p2                  # superblock details
 ext4win ls   disk1p2 /home/me/Music   # browse without mounting
 ext4win cat  disk1p2 /etc/os-release  # read a file without mounting
+ext4win help mount                    # every option, with examples
 ```
 
-`mount` stays in the foreground and unmounts on Ctrl+C. When elevated,
+`list` prints a table of source, type, size, label and UUID; when the service
+runs it, a MOUNTED column also shows where each one is mounted.
+
+Tab completion for PowerShell: add this line to your profile
+(`notepad $PROFILE`), then open a new terminal. `ext4win completions` also
+supports bash, zsh, fish and elvish.
+
+```powershell
+ext4win completions powershell | Out-String | Invoke-Expression
+```
+
+### The ext4win service
+
+Install the service once from an elevated terminal:
+
+```powershell
+sudo ext4win service install    # copies ext4win.exe to %ProgramFiles%\ext4win, starts it, auto-starts with Windows
+```
+
+From then on `mount` asks the service and returns at once, with no
+elevation needed for read-only mounts of physical disks:
+
+```powershell
+ext4win mount disk1p2 L:        # mounted until you unmount it (or reboot)
+ext4win mounts                  # what the service has mounted, and by whom
+ext4win umount L:               # or: ext4win umount all
+ext4win service status          # / start / stop / uninstall (elevated)
+```
+
+The service runs as LocalSystem and listens on the local named pipe
+`\\.\pipe\ext4win` (interactive users only, no remote clients). It opens image
+files and creates folder mount points *as the requesting user*, so you can
+only mount images you could open yourself. Read-write mounts of physical disks
+still require an elevated client. A mount can be unmounted by whoever made it
+or by an elevated user. Stopping the service, or shutting Windows down,
+unmounts everything cleanly. Requests are logged to
+`%ProgramFiles%\ext4win\service.log`. Rerun `service install` after rebuilding
+to update the installed copy.
+
+Without the service, `mount` stays in the foreground and unmounts on Ctrl+C
+(`--foreground` forces this even when the service is running). When elevated,
 drive letters are registered through the Mount Manager, so the drive shows up in
 the normal (non-elevated) Explorer too.
 
